@@ -50,19 +50,22 @@ type OpenAIBackendOptions struct {
 }
 
 type OpenAIBackendAPI struct {
-	baseURL      string
-	accessToken  string
-	accountID    string
-	sentinel     string
-	proof        string
-	turnstile    string
-	accountProxy string
-	proxy        ClientProvider
-	options      OpenAIBackendOptions
-	deviceID     string
-	sessionID    string
-	build        string
-	version      string
+	baseURL        string
+	accessToken    string
+	accountID      string
+	sentinel       string
+	proof          string
+	turnstile      string
+	accountProxy   string
+	proxy          ClientProvider
+	options        OpenAIBackendOptions
+	deviceID       string
+	sessionID      string
+	build          string
+	version        string
+	clientMu       sync.Mutex
+	apiClient      tls_client.HttpClient
+	resourceClient tls_client.HttpClient
 }
 
 type ClientProvider interface {
@@ -87,6 +90,49 @@ func (u *OpenAIBackendAPI) WithBaseURL(baseURL string) *OpenAIBackendAPI {
 		u.baseURL = trimmed
 	}
 	return u
+}
+
+// tlsClient 为当前会话实例懒加载独立的 TLS 客户端，确保单次调用链路（Prepare/对话/轮询）
+// 保持同一出口隧道，同时不同并发请求与换号重试彼此隔离。
+func (u *OpenAIBackendAPI) tlsClient(resource bool) (tls_client.HttpClient, error) {
+	u.clientMu.Lock()
+	defer u.clientMu.Unlock()
+	if resource {
+		if u.resourceClient != nil {
+			return u.resourceClient, nil
+		}
+		client, err := u.proxy.TLSClient(u.accountProxy, true)
+		if err != nil {
+			return nil, err
+		}
+		u.resourceClient = client
+		return client, nil
+	}
+	if u.apiClient != nil {
+		return u.apiClient, nil
+	}
+	client, err := u.proxy.TLSClient(u.accountProxy, false)
+	if err != nil {
+		return nil, err
+	}
+	u.apiClient = client
+	return client, nil
+}
+
+// Close 主动释放当前会话持有的空闲代理隧道连接，避免后台 HTTP/2 读循环残留。
+func (u *OpenAIBackendAPI) Close() {
+	u.clientMu.Lock()
+	apiClient := u.apiClient
+	resourceClient := u.resourceClient
+	u.apiClient = nil
+	u.resourceClient = nil
+	u.clientMu.Unlock()
+	if apiClient != nil {
+		apiClient.CloseIdleConnections()
+	}
+	if resourceClient != nil {
+		resourceClient.CloseIdleConnections()
+	}
 }
 
 // MemorySettings 表示 ChatGPT 官网 /backend-api/settings/user 返回的记忆开关状态。
@@ -494,7 +540,7 @@ func (u *OpenAIBackendAPI) Upload(ctx context.Context, data []byte, width int, h
 	req.Header.Set("Origin", u.baseURL)
 	req.Header.Set("Referer", u.baseURL+"/")
 	req.Header.Set("User-Agent", upstreamUserAgent)
-	client, err := u.proxy.TLSClient(u.accountProxy, true)
+	client, err := u.tlsClient(true)
 	if err != nil {
 		return nil, err
 	}
@@ -542,7 +588,7 @@ func (u *OpenAIBackendAPI) Download(ctx context.Context, conversationID string, 
 		req.Header.Set("Authorization", "Bearer "+u.accessToken)
 	}
 	req.Header.Set("Referer", u.baseURL+"/library")
-	client, err := u.proxy.TLSClient(u.accountProxy, true)
+	client, err := u.tlsClient(true)
 	if err != nil {
 		return nil, err
 	}
@@ -723,7 +769,7 @@ func (u *OpenAIBackendAPI) requestBody(ctx context.Context, method string, path 
 			req.AddCookie(&http.Cookie{Name: name, Value: value})
 		}
 	}
-	client, err := u.proxy.TLSClient(u.accountProxy, false)
+	client, err := u.tlsClient(false)
 	if err != nil {
 		return nil, err
 	}

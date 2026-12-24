@@ -113,34 +113,41 @@ func (s *ProxyService) Client(accountProxy string, resource bool, upstream bool)
 	return client
 }
 
+// TLSClient 每次生产调用创建独立 TLS 客户端（不再按 proxyURL 全局复用单条 HTTP/2 连接），
+// 避免动态代理池下所有账号挤在同一条 CONNECT 隧道上导致单节点卡顿雪崩；
+// s.tlsClient 仅保留为只读覆盖表供单元测试注入 stub。
 func (s *ProxyService) TLSClient(accountProxy string, resource bool, timeoutSeconds ...int) (tls_client.HttpClient, error) {
 	proxyURL, _ := s.proxy(accountProxy, resource, true)
-	timeout := 300
-	if len(timeoutSeconds) > 0 {
+	timeout := 180
+	if len(timeoutSeconds) > 0 && timeoutSeconds[0] > 0 {
 		timeout = timeoutSeconds[0]
 	}
 	key := proxyURL + "|" + strconv.Itoa(timeout)
 	s.clientMu.RLock()
-	if client := s.tlsClient[key]; client != nil {
-		s.clientMu.RUnlock()
-		return client, nil
+	client := s.tlsClient[key]
+	if client == nil && len(timeoutSeconds) == 0 {
+		client = s.tlsClient[proxyURL+"|300"]
 	}
 	s.clientMu.RUnlock()
-
-	s.clientMu.Lock()
-	defer s.clientMu.Unlock()
-	if client := s.tlsClient[key]; client != nil {
+	if client != nil {
 		return client, nil
 	}
-	options := []tls_client.HttpClientOption{tls_client.WithTimeoutSeconds(timeout), tls_client.WithClientProfile(profiles.Chrome_146), tls_client.WithRandomTLSExtensionOrder()}
+
+	idleTimeout := 30 * time.Second
+	options := []tls_client.HttpClientOption{
+		tls_client.WithTimeoutSeconds(timeout),
+		tls_client.WithClientProfile(profiles.Chrome_146),
+		tls_client.WithRandomTLSExtensionOrder(),
+		tls_client.WithTransportOptions(&tls_client.TransportOptions{
+			IdleConnTimeout:     &idleTimeout,
+			MaxIdleConns:        4,
+			MaxIdleConnsPerHost: 2,
+		}),
+	}
 	if proxyURL != "" {
 		options = append(options, tls_client.WithProxyUrl(normalizeProxyURL(proxyURL)))
 	}
-	client, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(), options...)
-	if err == nil {
-		s.tlsClient[key] = client
-	}
-	return client, err
+	return tls_client.NewHttpClient(tls_client.NewNoopLogger(), options...)
 }
 
 func (s *ProxyService) UpstreamClearance(ctx context.Context, targetURL string) (string, map[string]string) {
@@ -277,6 +284,7 @@ func (s *ProxyService) Test(ctx context.Context, proxyURL string) map[string]any
 	if err != nil {
 		return map[string]any{"ok": false, "status": 0, "latency_ms": time.Since(started).Milliseconds(), "error": redactProxyCredentials(err.Error()), "proxy_source": proxySource, "has_proxy": proxyURL != ""}
 	}
+	defer client.CloseIdleConnections()
 	req, err := fhttp.NewRequestWithContext(ctx, fhttp.MethodGet, "https://chatgpt.com/api/auth/csrf", nil)
 	if err != nil {
 		return map[string]any{"ok": false, "status": 0, "latency_ms": time.Since(started).Milliseconds(), "error": redactProxyCredentials(err.Error()), "proxy_source": proxySource, "has_proxy": proxyURL != ""}

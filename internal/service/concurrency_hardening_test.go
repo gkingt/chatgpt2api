@@ -258,3 +258,22 @@ func TestAuthServiceTouchThrottleAndConcurrency(t *testing.T) {
 	}
 	t.Fatal("expected LastUsedAt to be asynchronously persisted")
 }
+
+func TestProxyServiceTLSClientIsolation(t *testing.T) {
+	ps := NewProxyService(&config.Config{})
+	c1, err := ps.TLSClient("http://127.0.0.1:2260", false)
+	if err != nil {
+		t.Fatalf("TLSClient #1 error: %v", err)
+	}
+	defer c1.CloseIdleConnections()
+
+	c2, err := ps.TLSClient("http://127.0.0.1:2260", false)
+	if err != nil {
+		t.Fatalf("TLSClient #2 error: %v", err)
+	}
+	defer c2.CloseIdleConnections()
+
+	if c1 == c2 {
+		t.Fatalf("TLSClient must not return a globally shared singleton across calls")
+	}
+}

@@ -296,3 +296,5 @@ func TestOAuthRefreshErrorTruncationPreservesValidUTF8(t *testing.T) {
 		})
 	}
 }
+
+func (*quotaStub) CloseIdleConnections() {}

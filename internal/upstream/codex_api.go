@@ -74,6 +74,7 @@ func (c *CodexAPI) StartImageGen(ctx context.Context, prompt string, model strin
 	if err != nil {
 		return nil, err
 	}
+	defer client.CloseIdleConnections()
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, err

@@ -98,6 +98,9 @@ func main() {
 	handler.NewAudioHandler(audioService, logService).RegisterRoutes(v1)
 	engine.NoRoute(handler.Static("web"))
 	repo.FailRunningTasks(context.Background(), time.Now().UTC())
+	if err := repo.FailRunningLogs(context.Background(), time.Now().UTC()); err != nil {
+		log.Printf("收敛历史运行中日志失败: %v", err)
+	}
 	repo.ResetAccountImageInflight(context.Background())
 	if err := repo.RecoverLegacyLimitedAccounts(context.Background()); err != nil {
 		log.Printf("恢复历史限流账号失败: %v", err)

@@ -391,3 +391,7 @@ func TestGenerateImage401RefreshNetworkErrorPreservesHealthyAccount(t *testing.T
 		}
 	}
 }
+
+func (*multiAccountWebStub) CloseIdleConnections() {}
+
+func (*route401Stub) CloseIdleConnections() {}

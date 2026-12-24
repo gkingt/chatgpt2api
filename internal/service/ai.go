@@ -206,8 +206,10 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 			if s.config.Account.RemoveConversation && conversationID != "" {
 				client.DeleteConversation(context.Background(), conversationID)
 			}
+			client.Close()
 			break
 		}
+		client.Close()
 		s.accounts.RecordTextError(ctx, token, err)
 		callLog.Add("上游调用失败", map[string]any{"error": err.Error(), "response_started": emitted})
 		if emitted || !invalidTokenError(err) {
@@ -488,6 +490,11 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 			return msg
 		}
 		client := chatgpt.NewOpenAIBackendAPI(activeToken, lease.Proxy, s.proxy, s.config).WithAccountID(lease.AccountIDHeader)
+		defer func() {
+			if client != nil {
+				client.Close()
+			}
+		}()
 		callLog.Add("请求上游对话", map[string]any{"position": index, "model": s.config.DefaultModel})
 		policyText := strings.Builder{}
 		conversationID, err = client.StartConversation(ctx, []map[string]any{buildMessage()}, s.config.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
@@ -498,6 +505,7 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 			refreshed, authFailed, refreshErr := s.accounts.RefreshTokenAfter401(ctx, lease)
 			if refreshErr == nil && refreshed != "" && refreshed != activeToken {
 				activeToken = refreshed
+				client.Close()
 				client = chatgpt.NewOpenAIBackendAPI(activeToken, lease.Proxy, s.proxy, s.config).WithAccountID(lease.AccountIDHeader)
 				policyText.Reset()
 				conversationID, err = client.StartConversation(ctx, []map[string]any{buildMessage()}, s.config.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {

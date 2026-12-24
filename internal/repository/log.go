@@ -80,3 +80,27 @@ func (r *Repository) DeleteLogs(ctx context.Context, ids []string) (int64, error
 	result := r.db.WithContext(ctx).Where("id IN ?", ids).Delete(&Log{})
 	return result.RowsAffected, result.Error
 }
+
+// FailRunningLogs 在服务重启时把残留的 running 调用日志收敛为 failed，避免面板长期显示“调用中”。
+func (r *Repository) FailRunningLogs(ctx context.Context, now time.Time) error {
+	var items []Log
+	if err := r.db.WithContext(ctx).Where("status = ?", "running").Find(&items).Error; err != nil {
+		return err
+	}
+	stamp := now.UTC().Format("2006-01-02 15:04:05")
+	for _, item := range items {
+		detail := item.Detail
+		if detail == nil {
+			detail = map[string]any{}
+		}
+		detail["status"] = "failed"
+		detail["stage"] = "调用中断"
+		detail["error"] = "服务已重启，未完成的调用已中断"
+		detail["ended_at"] = stamp
+		detail["updated_at"] = stamp
+		if err := r.UpdateLog(ctx, item.ID, "服务重启中断", detail); err != nil {
+			return err
+		}
+	}
+	return nil
+}

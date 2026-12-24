@@ -9,6 +9,11 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-chatgpt2api} -d ${POSTGRES_DB:-chatgpt2api}"]
       interval: 10s
@@ -32,6 +37,7 @@ services:
       - ./data:/app/data
       - ./config.yaml:/app/config.yaml
     environment:
+      GIN_MODE: ${GIN_MODE:-release}
       # 留空时回退读取 config.yaml 中的 api-key，避免硬编码默认密钥覆盖已有配置
       CHATGPT2API_AUTH_KEY: ${CHATGPT2API_AUTH_KEY:-}
       # 200 并发生产推荐 PostgreSQL；如需单机轻量 SQLite 可设为 sqlite:///app/data/chatgpt2api.db
@@ -43,6 +49,11 @@ services:
       # 内部反代注册机旁路服务（管理后台「自动注册」页面使用，无需额外暴露 8100 到公网）
       REGISTER_SIDECAR_URL: ${REGISTER_SIDECAR_URL:-http://register-sidecar:8100}
       REGISTER_AUTH_KEY: ${REGISTER_AUTH_KEY:-}
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/healthz >/dev/null 2>&1 || exit 1"]
       interval: 15s
@@ -58,6 +69,11 @@ services:
     image: chatgpt2api-register-sidecar:latest
     container_name: chatgpt2api-register-sidecar
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     depends_on:
       app:
         condition: service_healthy
