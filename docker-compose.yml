@@ -1,13 +1,71 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: chatgpt2api-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-chatgpt2api}
+      POSTGRES_USER: ${POSTGRES_USER:-chatgpt2api}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-chatgpt2api} -d ${POSTGRES_DB:-chatgpt2api}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   app:
-    image: ghcr.io/basketikun/chatgpt2api:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: chatgpt2api:go-v2
     container_name: chatgpt2api
     restart: unless-stopped
+    stop_grace_period: 50s
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
-      - "3000:80"
+      - "${CHATGPT2API_PORT:-3000}:80"
     volumes:
       - ./data:/app/data
       - ./config.yaml:/app/config.yaml
     environment:
+      # 留空时回退读取 config.yaml 中的 api-key，避免硬编码默认密钥覆盖已有配置
       CHATGPT2API_AUTH_KEY: ${CHATGPT2API_AUTH_KEY:-}
-      DATABASE_URL: ${DATABASE_URL:-}
+      # 200 并发生产推荐 PostgreSQL；如需单机轻量 SQLite 可设为 sqlite:///app/data/chatgpt2api.db
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-chatgpt2api}:${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-chatgpt2api}?sslmode=disable}
+      DB_MAX_OPEN_CONNS: ${DB_MAX_OPEN_CONNS:-100}
+      DB_MAX_IDLE_CONNS: ${DB_MAX_IDLE_CONNS:-32}
+      MAX_INFLIGHT_REQUESTS: ${MAX_INFLIGHT_REQUESTS:-200}
+      MAX_INFLIGHT_PER_KEY: ${MAX_INFLIGHT_PER_KEY:-0}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # 可选独立 Python 注册机旁路服务：docker compose --profile register up -d --build
+  register-sidecar:
+    profiles: ["register"]
+    build:
+      context: ./register-sidecar
+      dockerfile: Dockerfile
+    image: chatgpt2api-register-sidecar:latest
+    container_name: chatgpt2api-register-sidecar
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${REGISTER_SIDECAR_PORT:-8100}:8100"
+    volumes:
+      - ./register-sidecar/data:/app/data
+    environment:
+      BIND_ADDR: "0.0.0.0"
+      PORT: "8100"
+      REGISTER_AUTH_KEY: ${REGISTER_AUTH_KEY:?请在 .env 中设置独立的 REGISTER_AUTH_KEY}
+      TARGET_API_BASE_URL: http://app:80
+      TARGET_API_KEY: ${TARGET_API_KEY:-${CHATGPT2API_AUTH_KEY:?请在 .env 中设置 TARGET_API_KEY 或 CHATGPT2API_AUTH_KEY}}
+      REGISTER_PROXY: ${REGISTER_PROXY:-}

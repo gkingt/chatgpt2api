@@ -1,0 +1,18 @@
+[project]
+name = "chatgpt2api-register-sidecar"
+version = "1.0.0"
+description = "Decoupled Python registration sidecar for Go chatgpt2api v2"
+requires-python = ">=3.13"
+dependencies = [
+    "curl-cffi>=0.15.0",
+    "fastapi>=0.136.0",
+    "pybase64>=1.4.3",
+    "requests>=2.32.0",
+    "uvicorn>=0.44.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1",
+    "pytest>=8.3.0",
+]

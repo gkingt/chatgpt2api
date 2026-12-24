@@ -115,5 +115,12 @@ chat_completion_cache:
   # 是否移除历史助手消息（按策略）
   drop_assistant_history: false
 
+# 高并发背压控制（面向 200 并发生产调优，0 表示不限制；修改后需重启服务生效）
+concurrency:
+  # /v1 接口全局最大在途请求数，超出立即返回 429 + Retry-After（也可通过 MAX_INFLIGHT_REQUESTS 覆盖）
+  max_inflight: 200
+  # 单 API Key 最大在途请求数（也可通过 MAX_INFLIGHT_PER_KEY 覆盖）
+  max_inflight_per_key: 0
+
 
 

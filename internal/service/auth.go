@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/repository"
@@ -118,11 +119,24 @@ type Identity struct {
 	Routes []string
 }
 
+const (
+	authTouchThrottleInterval = 60 * time.Second
+	maxTrackedTouchKeys       = 4096
+)
+
 type AuthService struct {
-	repo     *repository.Repository
-	adminKey string
-	mu       sync.RWMutex
-	keys     map[string]cachedKey
+	repo           *repository.Repository
+	adminKey       string
+	mu             sync.RWMutex
+	keys           map[string]cachedKey
+	touchMu        sync.Mutex
+	lastTouched    map[string]time.Time
+	touchSlots     chan struct{}
+	touchClosed    bool
+	touchWg        sync.WaitGroup
+	touchFailCount atomic.Int64
+	baseCtx        context.Context
+	baseCancel     context.CancelFunc
 }
 
 type cachedKey struct {
@@ -131,7 +145,40 @@ type cachedKey struct {
 }
 
 func NewAuthService(repo *repository.Repository, adminKey string) *AuthService {
-	return &AuthService{repo: repo, adminKey: adminKey, keys: map[string]cachedKey{}}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	return &AuthService{
+		repo:        repo,
+		adminKey:    adminKey,
+		keys:        map[string]cachedKey{},
+		lastTouched: map[string]time.Time{},
+		touchSlots:  make(chan struct{}, 16),
+		baseCtx:     baseCtx,
+		baseCancel:  baseCancel,
+	}
+}
+
+// Close 停止新的异步 touch 并在超时预算内等待进行中的写库收敛。
+func (s *AuthService) Close(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.touchMu.Lock()
+	s.touchClosed = true
+	s.touchMu.Unlock()
+	if s.baseCancel != nil {
+		s.baseCancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.touchWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *AuthService) apiKey(ctx context.Context, key string) (repository.APIKey, error) {
@@ -173,11 +220,63 @@ func (s *AuthService) Authenticate(ctx context.Context, authorization string, to
 		return Identity{}, err
 	}
 	if touch {
-		if err := s.repo.TouchAPIKey(ctx, item.ID, time.Now().UTC()); err != nil {
-			return Identity{}, err
-		}
+		s.touchAsync(item.ID, time.Now().UTC())
 	}
 	return Identity{ID: item.ID, Name: item.Name, Role: item.Role, Plans: SplitPlans(item.Plan), Routes: SplitRoutes(item.Route)}, nil
+}
+
+// touchAsync 对 api_keys.last_used_at 做 60s 节流与有界异步写入，消除高并发热点行锁争抢；
+// 写库失败时回滚本次节流时间戳，使后续请求可自动重试。
+func (s *AuthService) touchAsync(id string, now time.Time) {
+	s.touchMu.Lock()
+	if s.touchClosed {
+		s.touchMu.Unlock()
+		return
+	}
+	if prev, ok := s.lastTouched[id]; ok && now.Sub(prev) < authTouchThrottleInterval {
+		s.touchMu.Unlock()
+		return
+	}
+	if len(s.lastTouched) >= maxTrackedTouchKeys {
+		cutoff := now.Add(-10 * authTouchThrottleInterval)
+		for k, ts := range s.lastTouched {
+			if ts.Before(cutoff) {
+				delete(s.lastTouched, k)
+			}
+		}
+	}
+	s.lastTouched[id] = now
+	s.touchMu.Unlock()
+
+	select {
+	case s.touchSlots <- struct{}{}:
+		s.touchWg.Add(1)
+		go func() {
+			defer s.touchWg.Done()
+			defer func() { <-s.touchSlots }()
+			parent := s.baseCtx
+			if parent == nil {
+				parent = context.Background()
+			}
+			ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+			defer cancel()
+			if err := s.repo.TouchAPIKey(ctx, id, now); err != nil {
+				s.touchFailCount.Add(1)
+				s.touchMu.Lock()
+				if cur, ok := s.lastTouched[id]; ok && cur.Equal(now) {
+					delete(s.lastTouched, id)
+				}
+				s.touchMu.Unlock()
+			}
+		}()
+	default:
+		// 并发写槽已满，回退时间戳让后续窗口重试，绝不阻塞鉴权热路径
+		s.touchMu.Lock()
+		if cur, ok := s.lastTouched[id]; ok && cur.Equal(now) {
+			delete(s.lastTouched, id)
+		}
+		s.touchMu.Unlock()
+	}
 }
 
 func (s *AuthService) List(ctx context.Context) ([]repository.APIKey, error) {
@@ -305,6 +404,9 @@ func (s *AuthService) Delete(ctx context.Context, id string) error {
 	}
 	err = s.repo.DeleteAPIKey(ctx, id)
 	s.clearKeys()
+	s.touchMu.Lock()
+	delete(s.lastTouched, id)
+	s.touchMu.Unlock()
 	return err
 }
 

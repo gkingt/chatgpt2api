@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"math"
 	"regexp"
 	"strconv"
@@ -33,9 +37,13 @@ func ImageUsage(request ImageRequest, results []ImageResult) map[string]any {
 	output := 0
 	for _, result := range results {
 		width, height := fallbackWidth, fallbackHeight
-		if data, err := base64.StdEncoding.DecodeString(result.B64); err == nil {
-			if resultWidth, resultHeight, ok := imageDimensions(data); ok {
-				width, height = resultWidth, resultHeight
+		if result.Width > 0 && result.Height > 0 {
+			width, height = result.Width, result.Height
+		} else if result.B64 != "" {
+			if data, err := base64.StdEncoding.DecodeString(result.B64); err == nil {
+				if resultWidth, resultHeight, ok := imageDimensions(data); ok {
+					width, height = resultWidth, resultHeight
+				}
 			}
 		}
 		output += countGeneratedImageTokens(width, height, request.Quality)
@@ -146,6 +154,12 @@ func messageText(value any) string {
 }
 
 func imageDimensions(data []byte) (int, int, bool) {
+	if len(data) == 0 {
+		return 0, 0, false
+	}
+	if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+		return cfg.Width, cfg.Height, true
+	}
 	value, err := imaging.Decode(bytes.NewReader(data))
 	if err != nil {
 		return 0, 0, false

@@ -18,6 +18,7 @@ import (
 	tls_client "github.com/bogdanfinn/tls-client"
 	"github.com/bogdanfinn/tls-client/profiles"
 	netproxy "golang.org/x/net/proxy"
+	"golang.org/x/sync/singleflight"
 )
 
 type Clearance struct {
@@ -27,26 +28,69 @@ type Clearance struct {
 }
 
 type ProxyService struct {
-	config    *config.Config
-	mu        sync.RWMutex
-	clearance map[string]Clearance
-	clientMu  sync.Mutex
-	clients   map[string]*http.Client
-	tlsClient map[string]tls_client.HttpClient
+	config         *config.Config
+	mu             sync.RWMutex
+	clearance      map[string]Clearance
+	clearanceGroup singleflight.Group
+	clearanceWg    sync.WaitGroup
+	baseCtx        context.Context
+	baseCancel     context.CancelFunc
+	clientMu       sync.RWMutex
+	clients        map[string]*http.Client
+	tlsClient      map[string]tls_client.HttpClient
 }
 
 func NewProxyService(config *config.Config) *ProxyService {
-	return &ProxyService{config: config, clearance: map[string]Clearance{}, clients: map[string]*http.Client{}, tlsClient: map[string]tls_client.HttpClient{}}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	return &ProxyService{
+		config:     config,
+		clearance:  map[string]Clearance{},
+		clients:    map[string]*http.Client{},
+		tlsClient:  map[string]tls_client.HttpClient{},
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
+	}
+}
+
+func (s *ProxyService) Close(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	if s.baseCancel != nil {
+		s.baseCancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.clearanceWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *ProxyService) Client(accountProxy string, resource bool, upstream bool) *http.Client {
 	proxyURL, _ := s.proxy(accountProxy, resource, upstream)
+	s.clientMu.RLock()
+	if client := s.clients[proxyURL]; client != nil {
+		s.clientMu.RUnlock()
+		return client
+	}
+	s.clientMu.RUnlock()
+
 	s.clientMu.Lock()
 	defer s.clientMu.Unlock()
 	if client := s.clients[proxyURL]; client != nil {
 		return client
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 256
+	transport.MaxIdleConnsPerHost = 128
+	transport.MaxConnsPerHost = 256
+	transport.IdleConnTimeout = 90 * time.Second
 	if proxyURL != "" {
 		parsed, err := url.Parse(normalizeProxyURL(proxyURL))
 		if err == nil && (parsed.Scheme == "socks5" || parsed.Scheme == "socks5h") {
@@ -76,6 +120,13 @@ func (s *ProxyService) TLSClient(accountProxy string, resource bool, timeoutSeco
 		timeout = timeoutSeconds[0]
 	}
 	key := proxyURL + "|" + strconv.Itoa(timeout)
+	s.clientMu.RLock()
+	if client := s.tlsClient[key]; client != nil {
+		s.clientMu.RUnlock()
+		return client, nil
+	}
+	s.clientMu.RUnlock()
+
 	s.clientMu.Lock()
 	defer s.clientMu.Unlock()
 	if client := s.tlsClient[key]; client != nil {
@@ -93,19 +144,53 @@ func (s *ProxyService) TLSClient(accountProxy string, resource bool, timeoutSeco
 }
 
 func (s *ProxyService) UpstreamClearance(ctx context.Context, targetURL string) (string, map[string]string) {
-	if !s.config.ProxyRuntime.Enabled || s.config.ProxyRuntime.Clearance.Mode == "none" {
+	runtimeCfg := s.config.ProxyRuntimeSnapshot()
+	if !runtimeCfg.Enabled || runtimeCfg.Clearance.Mode == "none" {
 		return "", nil
 	}
-	bundle := s.CachedClearance("chatgpt.com")
-	if time.Now().After(bundle.ExpiresAt) {
-		bundle, _ = s.RefreshClearance(ctx, targetURL)
+	host := "chatgpt.com"
+	if parsed, err := url.Parse(targetURL); err == nil && parsed.Hostname() != "" {
+		host = parsed.Hostname()
+	}
+	bundle := s.CachedClearance(host)
+	if !bundle.ExpiresAt.IsZero() && time.Now().Before(bundle.ExpiresAt) {
+		return bundle.UserAgent, bundle.Cookies
+	}
+	// singleflight DoChan 按 host 去重并响应调用方取消，防止 Clearance 过期瞬间冲击 FlareSolverr 或阻塞已断连请求
+	ch := s.clearanceGroup.DoChan(host, func() (any, error) {
+		s.clearanceWg.Add(1)
+		defer s.clearanceWg.Done()
+		if fresh := s.CachedClearance(host); !fresh.ExpiresAt.IsZero() && time.Now().Before(fresh.ExpiresAt) {
+			return fresh, nil
+		}
+		timeoutSec := runtimeCfg.Clearance.TimeoutSeconds
+		if timeoutSec <= 0 {
+			timeoutSec = 60
+		}
+		parent := s.baseCtx
+		if parent == nil {
+			parent = context.Background()
+		}
+		refreshCtx, cancel := context.WithTimeout(parent, time.Duration(timeoutSec+5)*time.Second)
+		defer cancel()
+		return s.RefreshClearance(refreshCtx, targetURL)
+	})
+	select {
+	case res := <-ch:
+		if res.Err == nil {
+			if refreshed, ok := res.Val.(Clearance); ok {
+				return refreshed.UserAgent, refreshed.Cookies
+			}
+		}
+	case <-ctx.Done():
 	}
 	return bundle.UserAgent, bundle.Cookies
 }
 
 func (s *ProxyService) RefreshClearance(ctx context.Context, targetURL string) (Clearance, error) {
-	settings := s.config.ProxyRuntime.Clearance
-	if !s.config.ProxyRuntime.Enabled || settings.Mode == "none" {
+	runtimeCfg := s.config.ProxyRuntimeSnapshot()
+	settings := runtimeCfg.Clearance
+	if !runtimeCfg.Enabled || settings.Mode == "none" {
 		return Clearance{}, errors.New("clearance is disabled")
 	}
 	parsed, err := url.Parse(targetURL)

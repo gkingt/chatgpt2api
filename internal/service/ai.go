@@ -28,15 +28,29 @@ import (
 	"github.com/disintegration/imaging"
 )
 
+type sharedProtocolCall struct {
+	mu      sync.Mutex
+	waiters int
+	cancel  context.CancelFunc
+	done    chan struct{}
+	val     any
+	err     error
+}
+
 type AIService struct {
-	accounts *AccountService
-	catalog  *CatalogService
-	images   *ImageService
-	logs     *LogService
-	proxy    *ProxyService
-	config   *config.Config
-	cacheMu  sync.Mutex
-	cache    map[string]cachedProtocol
+	accounts   *AccountService
+	catalog    *CatalogService
+	images     *ImageService
+	logs       *LogService
+	proxy      *ProxyService
+	config     *config.Config
+	cacheMu    sync.Mutex
+	cache      map[string]cachedProtocol
+	inflightMu sync.Mutex
+	inflight   map[string]*sharedProtocolCall
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	inflightWg sync.WaitGroup
 }
 type cachedProtocol struct {
 	Value     json.RawMessage
@@ -65,6 +79,8 @@ type ImageResult struct {
 	B64           string
 	URL           string
 	RevisedPrompt string
+	Width         int
+	Height        int
 }
 type ImageError struct {
 	Err            error
@@ -80,7 +96,40 @@ type ImageError struct {
 func (e *ImageError) Error() string { return e.Err.Error() }
 
 func NewAIService(accounts *AccountService, catalog *CatalogService, images *ImageService, logs *LogService, proxy *ProxyService, config *config.Config) *AIService {
-	return &AIService{accounts: accounts, catalog: catalog, images: images, logs: logs, proxy: proxy, config: config, cache: map[string]cachedProtocol{}}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	return &AIService{
+		accounts:   accounts,
+		catalog:    catalog,
+		images:     images,
+		logs:       logs,
+		proxy:      proxy,
+		config:     config,
+		cache:      map[string]cachedProtocol{},
+		inflight:   map[string]*sharedProtocolCall{},
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
+	}
+}
+
+// Close 取消并等待所有仍在进行的共享协议计算收敛，配合优雅停机释放上游连接。
+func (s *AIService) Close(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	if s.baseCancel != nil {
+		s.baseCancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.inflightWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *AIService) Text(ctx context.Context, modelName string, messages []map[string]any, effort string, search bool, delta func(string) error, callLog *CallLog) (string, error) {
@@ -98,6 +147,7 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 	if backendModel != "auto" {
 		accountTypes, err = s.catalog.AccountTypesForModel(ctx, backendModel)
 		if err != nil {
+			callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 			return "", err
 		}
 	}
@@ -221,7 +271,8 @@ func (s *AIService) ProtocolCacheKey(protocol string, body map[string]any, messa
 }
 
 func (s *AIService) CachedProtocol(key string, stream bool, target any) bool {
-	if !s.config.Cache.Enabled || s.config.Cache.TTLSeconds <= 0 || stream && !s.config.Cache.StreamCache {
+	cacheCfg := s.config.CacheSnapshot()
+	if !cacheCfg.Enabled || cacheCfg.TTLSeconds <= 0 || stream && !cacheCfg.StreamCache {
 		return false
 	}
 	s.cacheMu.Lock()
@@ -234,8 +285,81 @@ func (s *AIService) CachedProtocol(key string, stream bool, target any) bool {
 	return json.Unmarshal(item.Value, target) == nil
 }
 
+// DoProtocol 对相同缓存键的非流式协议计算做引用计数 singleflight 合并：
+// - 缓存关闭时直接使用调用方原始 ctx 同步执行，保持精确取消传播；
+// - 缓存开启时仅在所有等待者全部退出后才取消共享上游计算，避免单个 leader 断连误杀 follower，同时杜绝无人等待的 5 分钟僵尸计算；
+// - 返回值 joined=true 仅对复用已有在途计算的 follower 置位。
+func (s *AIService) DoProtocol(ctx context.Context, key string, fn func(context.Context) (any, error)) (any, bool, error) {
+	cacheCfg := s.config.CacheSnapshot()
+	if !cacheCfg.Enabled || cacheCfg.TTLSeconds <= 0 || key == "" {
+		val, err := fn(ctx)
+		return val, false, err
+	}
+
+	s.inflightMu.Lock()
+	if s.inflight == nil {
+		s.inflight = map[string]*sharedProtocolCall{}
+	}
+	call, exists := s.inflight[key]
+	joined := false
+	if exists {
+		call.mu.Lock()
+		call.waiters++
+		call.mu.Unlock()
+		joined = true
+		s.inflightMu.Unlock()
+	} else {
+		parentCtx := s.baseCtx
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		callCtx, cancel := context.WithTimeout(parentCtx, 5*time.Minute)
+		call = &sharedProtocolCall{
+			waiters: 1,
+			cancel:  cancel,
+			done:    make(chan struct{}),
+		}
+		s.inflight[key] = call
+		s.inflightWg.Add(1)
+		s.inflightMu.Unlock()
+
+		go func() {
+			defer s.inflightWg.Done()
+			defer cancel()
+			val, err := fn(callCtx)
+			s.inflightMu.Lock()
+			if s.inflight[key] == call {
+				delete(s.inflight, key)
+			}
+			s.inflightMu.Unlock()
+			call.val, call.err = val, err
+			close(call.done)
+		}()
+	}
+
+	select {
+	case <-call.done:
+		return call.val, joined, call.err
+	case <-ctx.Done():
+		call.mu.Lock()
+		call.waiters--
+		shouldCancel := call.waiters == 0
+		call.mu.Unlock()
+		if shouldCancel {
+			s.inflightMu.Lock()
+			if s.inflight[key] == call {
+				delete(s.inflight, key)
+			}
+			s.inflightMu.Unlock()
+			call.cancel()
+		}
+		return nil, false, ctx.Err()
+	}
+}
+
 func (s *AIService) StoreProtocol(key string, stream bool, value any) {
-	if !s.config.Cache.Enabled || s.config.Cache.TTLSeconds <= 0 || stream && !s.config.Cache.StreamCache {
+	cacheCfg := s.config.CacheSnapshot()
+	if !cacheCfg.Enabled || cacheCfg.TTLSeconds <= 0 || stream && !cacheCfg.StreamCache {
 		return
 	}
 	data, err := json.Marshal(value)
@@ -250,7 +374,7 @@ func (s *AIService) StoreProtocol(key string, stream bool, value any) {
 			delete(s.cache, current)
 		}
 	}
-	for len(s.cache) >= max(1, s.config.Cache.MaxEntries) {
+	for len(s.cache) >= max(1, cacheCfg.MaxEntries) {
 		oldest := ""
 		for current, item := range s.cache {
 			if oldest == "" || item.ExpiresAt.Before(s.cache[oldest].ExpiresAt) {
@@ -259,7 +383,7 @@ func (s *AIService) StoreProtocol(key string, stream bool, value any) {
 		}
 		delete(s.cache, oldest)
 	}
-	s.cache[key] = cachedProtocol{Value: data, ExpiresAt: now.Add(time.Duration(s.config.Cache.TTLSeconds) * time.Second)}
+	s.cache[key] = cachedProtocol{Value: data, ExpiresAt: now.Add(time.Duration(cacheCfg.TTLSeconds) * time.Second)}
 }
 
 // generateImage 选一个账号生成一张图；accountSwitched 表示因账号限流/上传429/401需切换其他账号，retryable 表示换号重试可能成功。
@@ -489,7 +613,12 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
 		return ImageResult{}, lease.AccountID, false, false, imageErr
 	}
-	result := ImageResult{B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, RevisedPrompt: request.Prompt}
+	width, height, _ := imageDimensions(data)
+	b64 := ""
+	if !strings.EqualFold(strings.TrimSpace(request.ResponseFormat), "url") {
+		b64 = base64.StdEncoding.EncodeToString(data)
+	}
+	result := ImageResult{B64: b64, URL: stored.URL, RevisedPrompt: request.Prompt, Width: width, Height: height}
 	callLog.Add("图片已保存", map[string]any{"position": index, "url": stored.URL})
 	outcome = repository.ImageOutcome{Kind: repository.ImageOutcomeSuccess}
 	return result, lease.AccountID, false, false, nil

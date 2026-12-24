@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -23,9 +24,10 @@ type Config struct {
 	ImageModelName string          `yaml:"image_model_name" json:"image_model_name"`
 	Account        AccountSettings `yaml:"account" json:"account"`
 	Image          ImageSettings   `yaml:"image" json:"image"`
-	ProxyRuntime   ProxyRuntime    `yaml:"proxy_runtime" json:"proxy_runtime"`
-	Cache          CacheSettings   `yaml:"chat_completion_cache" json:"chat_completion_cache"`
-	MaxUploadMB    int64           `yaml:"max_upload_mb" json:"max_upload_mb"`
+	ProxyRuntime   ProxyRuntime        `yaml:"proxy_runtime" json:"proxy_runtime"`
+	Cache          CacheSettings       `yaml:"chat_completion_cache" json:"chat_completion_cache"`
+	Concurrency    ConcurrencySettings `yaml:"concurrency" json:"concurrency"`
+	MaxUploadMB    int64               `yaml:"max_upload_mb" json:"max_upload_mb"`
 	Port           string          `yaml:"-" json:"-"`
 	Bind           string          `yaml:"-" json:"-"`
 	Version        string          `yaml:"-" json:"-"`
@@ -95,12 +97,17 @@ type CacheSettings struct {
 	DropAssistantHistory   bool `yaml:"drop_assistant_history" json:"drop_assistant_history"`
 }
 
+type ConcurrencySettings struct {
+	MaxInflight       int `yaml:"max_inflight" json:"max_inflight"`
+	MaxInflightPerKey int `yaml:"max_inflight_per_key" json:"max_inflight_per_key"`
+}
+
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
+	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}, Concurrency: ConcurrencySettings{MaxInflight: 200, MaxInflightPerKey: 0}}
 	if len(data) > 0 {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, err
@@ -130,6 +137,16 @@ func Load(path string) (*Config, error) {
 		}
 		cfg.Bind = value
 	}
+	if value := strings.TrimSpace(os.Getenv("MAX_INFLIGHT_REQUESTS")); value != "" {
+		if n, err := strconv.Atoi(value); err == nil && n >= 0 {
+			cfg.Concurrency.MaxInflight = n
+		}
+	}
+	if value := strings.TrimSpace(os.Getenv("MAX_INFLIGHT_PER_KEY")); value != "" {
+		if n, err := strconv.Atoi(value); err == nil && n >= 0 {
+			cfg.Concurrency.MaxInflightPerKey = n
+		}
+	}
 	if data, err := os.ReadFile("VERSION"); err == nil && strings.TrimSpace(string(data)) != "" {
 		cfg.Version = strings.TrimSpace(string(data))
 	}
@@ -158,6 +175,33 @@ func (c *Config) Public() map[string]any {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.publicLocked()
+}
+
+func (c *Config) CacheSnapshot() CacheSettings {
+	if c == nil {
+		return CacheSettings{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Cache
+}
+
+func (c *Config) ProxyRuntimeSnapshot() ProxyRuntime {
+	if c == nil {
+		return ProxyRuntime{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.ProxyRuntime
+}
+
+func (c *Config) ConcurrencySnapshot() ConcurrencySettings {
+	if c == nil {
+		return ConcurrencySettings{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Concurrency
 }
 
 func (c *Config) Update(values map[string]any) (map[string]any, error) {
@@ -217,6 +261,9 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 		return nil, err
 	}
 	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.Account, c.Image, c.ProxyRuntime, c.Cache = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, current.Account, current.Image, current.ProxyRuntime, current.Cache
+	if _, ok := c.raw["concurrency"]; ok {
+		c.Concurrency = current.Concurrency
+	}
 	c.ImageModelName = current.ImageModelName
 	if current.MaxUploadMB > 0 {
 		c.MaxUploadMB = current.MaxUploadMB

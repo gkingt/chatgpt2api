@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -109,7 +110,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 		c.Writer.Flush()
 		return
 	}
-	cacheKey := h.service.ProtocolCacheKey("chat.completions", body, messages, stream)
+	cacheKey := protocolScopedCacheKey(h.service.ProtocolCacheKey("chat.completions", body, messages, stream), identity(c))
 	if stream {
 		var cached []gin.H
 		if !search && h.service.CachedProtocol(cacheKey, true, &cached) {
@@ -180,41 +181,70 @@ func (h *AIHandler) chat(c *gin.Context) {
 		callLog.Save("命中缓存", "success", nil)
 		return
 	}
-	id, created := service.NewID("chatcmpl-"), time.Now().Unix()
-	text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil, callLog)
+	reqCtx := c.Request.Context()
+	// 异步闭包严禁捕获可被 Gin 复用的 *gin.Context，仅使用独立参数与 DoProtocol 注入的 callCtx
+	computeChat := func(callCtx context.Context) (any, error) {
+		if !search {
+			var hit gin.H
+			if h.service.CachedProtocol(cacheKey, false, &hit) {
+				return hit, nil
+			}
+		}
+		id, created := service.NewID("chatcmpl-"), time.Now().Unix()
+		text, err := h.service.Text(callCtx, model, messages, effort, search, nil, callLog)
+		if err != nil {
+			return nil, err
+		}
+		message := gin.H{"role": "assistant", "content": text}
+		finish := "stop"
+		if functionTools {
+			calls := protocol.ParseToolCalls(text)
+			if len(calls) > 0 {
+				message["content"] = protocol.VisibleToolText(text)
+				message["tool_calls"] = openAIToolCalls(calls)
+				finish = "tool_calls"
+			}
+		}
+		response := gin.H{
+			"id": id, "object": "chat.completion", "created": created, "model": model,
+			"choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": finish}},
+			"usage":   service.CompletionUsage(messages, text, model),
+		}
+		if search {
+			annotations := protocol.SearchAnnotations(text)
+			if len(annotations) > 0 {
+				items := make([]gin.H, 0, len(annotations))
+				for _, annotation := range annotations {
+					items = append(items, gin.H{"type": "url_citation", "url_citation": annotation})
+				}
+				message["annotations"] = items
+			}
+		} else {
+			h.service.StoreProtocol(cacheKey, false, response)
+		}
+		return response, nil
+	}
+	var (
+		res    any
+		shared bool
+		err    error
+	)
+	if !search {
+		res, shared, err = h.service.DoProtocol(reqCtx, cacheKey, computeChat)
+	} else {
+		res, err = computeChat(reqCtx)
+	}
 	if err != nil {
+		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 		writeError(c, http.StatusBadGateway, err)
 		return
 	}
-	message := gin.H{"role": "assistant", "content": text}
-	finish := "stop"
-	if functionTools {
-		calls := protocol.ParseToolCalls(text)
-		if len(calls) > 0 {
-			message["content"] = protocol.VisibleToolText(text)
-			message["tool_calls"] = openAIToolCalls(calls)
-			finish = "tool_calls"
-		}
+	if shared {
+		callLog.Save("命中合并请求", "success", nil)
+	} else {
+		callLog.Save("命中缓存", "success", nil)
 	}
-	response := gin.H{
-		"id": id, "object": "chat.completion", "created": created, "model": model,
-		"choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": finish}},
-		"usage":   service.CompletionUsage(messages, text, model),
-	}
-	if search {
-		annotations := protocol.SearchAnnotations(text)
-		if len(annotations) > 0 {
-			items := make([]gin.H, 0, len(annotations))
-			for _, annotation := range annotations {
-				items = append(items, gin.H{"type": "url_citation", "url_citation": annotation})
-			}
-			message["annotations"] = items
-		}
-	}
-	if !search {
-		h.service.StoreProtocol(cacheKey, false, response)
-	}
-	c.JSON(http.StatusOK, response)
+	c.JSON(http.StatusOK, res)
 }
 
 func (h *AIHandler) responses(c *gin.Context) {
@@ -275,7 +305,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 		c.JSON(http.StatusOK, response)
 		return
 	}
-	cacheKey := h.service.ProtocolCacheKey("responses", body, messages, stream)
+	cacheKey := protocolScopedCacheKey(h.service.ProtocolCacheKey("responses", body, messages, stream), identity(c))
 	if stream {
 		if !search {
 			var cached []gin.H
@@ -373,20 +403,51 @@ func (h *AIHandler) responses(c *gin.Context) {
 			return
 		}
 	}
-	id, created := service.NewID("resp_"), time.Now().Unix()
-	text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, nil, callLog)
+	reqCtx := c.Request.Context()
+	effort := thinkingEffort(body)
+	// 异步闭包严禁捕获可被 Gin 复用的 *gin.Context，仅使用独立参数与 DoProtocol 注入的 callCtx
+	computeResponse := func(callCtx context.Context) (any, error) {
+		if !search {
+			var hit gin.H
+			if h.service.CachedProtocol(cacheKey, false, &hit) {
+				return hit, nil
+			}
+		}
+		id, created := service.NewID("resp_"), time.Now().Unix()
+		text, err := h.service.Text(callCtx, model, messages, effort, search, nil, callLog)
+		if err != nil {
+			return nil, err
+		}
+		response := responseObject(id, model, created, text, messages)
+		if search {
+			query := protocol.SearchQuery(messages)
+			response = completedResponse(id, model, created, []any{webSearchItem(query, service.NewID("ws_"), "completed"), textOutputItem(text, service.NewID("msg_"), "completed")}, responseUsage(messages, text, model), false)
+		} else {
+			h.service.StoreProtocol(cacheKey, false, response)
+		}
+		return response, nil
+	}
+	var (
+		res    any
+		shared bool
+		err    error
+	)
+	if !search {
+		res, shared, err = h.service.DoProtocol(reqCtx, cacheKey, computeResponse)
+	} else {
+		res, err = computeResponse(reqCtx)
+	}
 	if err != nil {
+		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 		writeError(c, http.StatusBadGateway, err)
 		return
 	}
-	response := responseObject(id, model, created, text, messages)
-	if search {
-		query := protocol.SearchQuery(messages)
-		response = completedResponse(id, model, created, []any{webSearchItem(query, service.NewID("ws_"), "completed"), textOutputItem(text, service.NewID("msg_"), "completed")}, responseUsage(messages, text, model), false)
+	if shared {
+		callLog.Save("命中合并请求", "success", nil)
 	} else {
-		h.service.StoreProtocol(cacheKey, false, response)
+		callLog.Save("命中缓存", "success", nil)
 	}
-	c.JSON(http.StatusOK, response)
+	c.JSON(http.StatusOK, res)
 }
 
 func (h *AIHandler) messages(c *gin.Context) {
@@ -662,6 +723,10 @@ func parseImageRequestWithResolver(c *gin.Context, resolver *localImageResolver)
 	return validateImageRequest(c, result)
 }
 func validateImageRequest(c *gin.Context, result service.ImageRequest) (service.ImageRequest, error) {
+	result.ResponseFormat = strings.ToLower(strings.TrimSpace(result.ResponseFormat))
+	if result.ResponseFormat == "" {
+		result.ResponseFormat = "b64_json"
+	}
 	if result.Prompt == "" {
 		return result, errors.New("prompt is required")
 	}
@@ -1291,4 +1356,15 @@ func writeImageError(c *gin.Context, err error) {
 		}
 	}
 	c.JSON(status, gin.H{"error": gin.H{"message": message, "type": errorType, "param": param, "code": code}})
+}
+
+// protocolScopedCacheKey 在密钥配置了套餐授权限制时将套餐集合并入缓存/合并键，
+// 防止不同权限的 API Key 互相命中缓存或污染同一 singleflight 组。
+func protocolScopedCacheKey(base string, ident service.Identity) string {
+	if base == "" || len(ident.Plans) == 0 {
+		return base
+	}
+	plans := slices.Clone(ident.Plans)
+	slices.Sort(plans)
+	return base + "|plans:" + strings.Join(plans, ",")
 }
