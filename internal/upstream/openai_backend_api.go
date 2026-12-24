@@ -30,8 +30,7 @@ const (
 const upstreamUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
 const defaultDataBuild = "5750d92c02e7d1b6aa2ea1ffdb1c1fb376272952"
 const defaultBuildNumber = ""
-const upstreamRetryBudgetSeconds = 15.0
-const upstreamRetryMaxDelaySeconds = 10.0
+const upstreamRetryBudget = 15 * time.Second
 const upstreamRetryBaseDelay = 700 * time.Millisecond
 
 var scriptSources = []string{"https://chatgpt.com/backend-api/sentinel/sdk.js"}
@@ -59,6 +58,8 @@ type OpenAIBackendAPI struct {
 	accountProxy   string
 	proxy          ClientProvider
 	options        OpenAIBackendOptions
+	image          config.ImageSettings
+	apiRetry       retryPolicy
 	deviceID       string
 	sessionID      string
 	build          string
@@ -74,8 +75,32 @@ type ClientProvider interface {
 }
 
 func NewOpenAIBackendAPI(token string, accountProxy string, proxy ClientProvider, cfg *config.Config) *OpenAIBackendAPI {
-	options := OpenAIBackendOptions{DefaultUpstreamModelName: cfg.DefaultModel, DefaultThinkingEffort: cfg.ThinkingEffort, ImagePollTimeoutSeconds: float64(cfg.Image.PollTimeoutSeconds), ImagePollIntervalSeconds: cfg.Image.PollIntervalSeconds, ImagePollInitialWait: cfg.Image.PollInitialWaitSeconds}
-	return &OpenAIBackendAPI{baseURL: chatGPTBaseURL, accessToken: token, accountProxy: accountProxy, proxy: proxy, options: options, deviceID: uuid.NewString(), sessionID: uuid.NewString(), build: defaultBuildNumber, version: defaultDataBuild}
+	return NewBackendWithSettings(token, accountProxy, proxy, cfg.GenerationSnapshot())
+}
+
+func NewBackendWithSettings(token string, accountProxy string, proxy ClientProvider, settings config.GenerationSettings) *OpenAIBackendAPI {
+	image := settings.Image
+	options := OpenAIBackendOptions{DefaultUpstreamModelName: settings.DefaultModel, DefaultThinkingEffort: settings.ThinkingEffort, ImagePollTimeoutSeconds: float64(image.PollTimeoutSeconds), ImagePollIntervalSeconds: image.PollIntervalSeconds, ImagePollInitialWait: image.PollInitialWaitSeconds}
+	return &OpenAIBackendAPI{
+		baseURL: chatGPTBaseURL, accessToken: token, accountProxy: accountProxy, proxy: proxy,
+		options: options, image: image, deviceID: uuid.NewString(), sessionID: uuid.NewString(),
+		build: defaultBuildNumber, version: defaultDataBuild,
+		apiRetry: retryPolicy{window: upstreamRetryBudget, baseDelay: upstreamRetryBaseDelay},
+	}
+}
+
+// WithImageRetries applies the image-specific window only to this conversation.
+func (u *OpenAIBackendAPI) WithImageRetries(log func(string)) *OpenAIBackendAPI {
+	u.apiRetry = retryPolicy{
+		window:    time.Duration(u.image.UpstreamRetrySeconds) * time.Second,
+		baseDelay: time.Duration(u.image.RetryBaseDelayMS) * time.Millisecond,
+		log:       log,
+	}
+	return u
+}
+
+func (u *OpenAIBackendAPI) transferPolicy(stage string, retries int) retryPolicy {
+	return retryPolicy{stage: stage, maxRetries: retries, baseDelay: time.Duration(u.image.RetryBaseDelayMS) * time.Millisecond, log: u.apiRetry.log}
 }
 
 // WithAccountID 设置 ChatGPT-Account-ID；网页端在账号有 account id 时会带上该头。
@@ -544,7 +569,7 @@ func (u *OpenAIBackendAPI) Upload(ctx context.Context, data []byte, width int, h
 		return nil, errors.New("upstream file upload metadata is incomplete")
 	}
 	// Only replay the PUT to this blob. Creating and finalizing the file are POSTs.
-	_, err = retryImageTransfer(ctx, func() ([]byte, error) {
+	_, err = retryImageTransfer(ctx, u.transferPolicy("上传参考图", u.image.UploadRetries), func() ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, bytes.NewReader(data))
 		if err != nil {
 			return nil, err
@@ -574,22 +599,27 @@ func (u *OpenAIBackendAPI) Download(ctx context.Context, conversationID string, 
 	if conversationID != "" {
 		path += "&conversation_id=" + conversationID
 	}
-	for refreshed := false; ; refreshed = true {
-		downloadURL, err := retryImageTransfer(ctx, func() (string, error) {
+	address := u.transferPolicy("获取图片下载地址", u.image.DownloadURLRetries)
+	content := u.transferPolicy("下载图片内容", u.image.DownloadRetries)
+	for refreshed := 0; ; refreshed++ {
+		downloadURL, err := retryImageTransfer(ctx, address, func() (string, error) {
 			return u.imageDownloadURL(ctx, path)
 		})
 		if err != nil {
 			return nil, fmt.Errorf("获取图片下载地址: %w", err)
 		}
-		data, err := retryImageTransfer(ctx, func() ([]byte, error) {
+		data, err := retryImageTransfer(ctx, content, func() ([]byte, error) {
 			return u.downloadImage(ctx, downloadURL)
 		})
 		if err == nil {
 			return data, nil
 		}
-		// Refresh an expired signed URL once, using the same file and conversation.
+		// Refresh only the signed URL, using the same file and conversation.
 		var httpErr *UpstreamHTTPError
-		if !refreshed && errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden) {
+		if refreshed < u.image.SignedURLRefreshes && errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden) {
+			if content.log != nil {
+				content.log(fmt.Sprintf("下载图片返回 HTTP %d，第 %d/%d 次刷新下载地址", httpErr.StatusCode, refreshed+1, u.image.SignedURLRefreshes))
+			}
 			continue
 		}
 		return nil, fmt.Errorf("下载图片内容: %w", err)
@@ -914,7 +944,7 @@ func (u *OpenAIBackendAPI) applyHeaders(req *http.Request, path string, targetPa
 // Only safe for idempotent calls (GET/PATCH and read-only POSTs) — never use it
 // for /backend-api/f/conversation, where a retry could duplicate a turn.
 func (u *OpenAIBackendAPI) requestRetry(ctx context.Context, method string, path string, payload any, extra map[string]string) (*http.Response, error) {
-	return u.requestRetryBudget(ctx, method, path, payload, extra, time.Duration(upstreamRetryBudgetSeconds*float64(time.Second)))
+	return u.requestRetryBudget(ctx, method, path, payload, extra, u.apiRetry.window)
 }
 
 // requestRetryBudget retries transient connection failures until the wall clock
@@ -922,7 +952,10 @@ func (u *OpenAIBackendAPI) requestRetry(ctx context.Context, method string, path
 // attempt count, so long running jobs budget by time instead.
 func (u *OpenAIBackendAPI) requestRetryBudget(ctx context.Context, method string, path string, payload any, extra map[string]string, budget time.Duration) (*http.Response, error) {
 	var response *http.Response
-	err := retryTransient(ctx, budget, func() error {
+	policy := u.apiRetry
+	policy.window = budget
+	policy.stage = "上游请求 " + strings.SplitN(path, "?", 2)[0]
+	err := policy.run(ctx, func() error {
 		current, err := u.request(ctx, method, path, payload, extra)
 		if err != nil {
 			return err

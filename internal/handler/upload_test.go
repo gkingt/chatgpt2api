@@ -50,6 +50,7 @@ func setupUploadTestRouter(t *testing.T) (*gin.Engine, *service.UploadService, *
 		Image:       config.ImageSettings{RetentionDays: 30, Storage: config.ImageStorage{Mode: "local"}},
 	}
 	authService := service.NewAuthService(repo, cfg.APIKey)
+	t.Cleanup(func() { _ = authService.Close(context.Background()) })
 	userA, err := authService.Create(context.Background(), "User A", "key-user-a", []string{"free"}, []string{"web"})
 	if err != nil {
 		t.Fatal(err)

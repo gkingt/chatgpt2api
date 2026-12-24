@@ -6,7 +6,7 @@ import hmac
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictBool
 
 from services.account_service import account_service
 from services.config import config
@@ -21,6 +21,9 @@ class RegisterConfigRequest(BaseModel):
     threads: int | None = None
     mode: str | None = None
     target_quota: int | None = None
+    auto_start_register_enabled: StrictBool | None = None
+    auto_start_register_min_quota: int | None = Field(None, strict=True, ge=1)
+    auto_start_check_interval: int | None = Field(None, strict=True, ge=5, le=3600)
     target_available: int | None = None
     check_interval: int | None = None
 

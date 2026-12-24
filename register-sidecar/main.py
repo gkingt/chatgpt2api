@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 
@@ -10,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from api.register import create_router
 from services.account_service import account_service
 from services.config import config
+from services.register_service import register_service
 
 
 def create_app() -> FastAPI:
@@ -19,8 +21,10 @@ def create_app() -> FastAPI:
             raise RuntimeError("请先在环境变量 REGISTER_AUTH_KEY 中设置独立的注册机管理密钥")
         account_service.start_background_sync(interval_secs=30.0)
         try:
+            register_service.start_monitor()
             yield
         finally:
+            await asyncio.to_thread(register_service.stop_monitor)
             account_service.stop_background_sync()
 
     app = FastAPI(title="chatgpt2api-register-sidecar", version="1.0.0", lifespan=lifespan)

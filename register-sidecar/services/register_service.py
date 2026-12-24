@@ -114,7 +114,15 @@ def _now() -> str:
 
 
 def _default_config() -> dict:
-    return {**copy.deepcopy(openai_register.DEFAULT_CONFIG), "mode": "total", "target_quota": 100, "target_available": 10, "check_interval": 5, "enabled": False, "stats": {"success": 0, "fail": 0, "done": 0, "running": 0, "threads": openai_register.DEFAULT_CONFIG["threads"], "elapsed_seconds": 0, "avg_seconds": 0, "success_rate": 0, "current_quota": 0, "current_available": 0}}
+    return {
+        **copy.deepcopy(openai_register.DEFAULT_CONFIG),
+        "mode": "total", "target_quota": 100, "target_available": 10, "check_interval": 5,
+        "auto_start_register_enabled": False,
+        "auto_start_register_min_quota": 100,
+        "auto_start_check_interval": 30,
+        "enabled": False,
+        "stats": {"success": 0, "fail": 0, "done": 0, "running": 0, "threads": openai_register.DEFAULT_CONFIG["threads"], "elapsed_seconds": 0, "avg_seconds": 0, "success_rate": 0, "current_quota": 0, "current_available": 0},
+    }
 
 
 def _normalize(raw: dict) -> dict:
@@ -127,6 +135,18 @@ def _normalize(raw: dict) -> dict:
         raise ValueError("注册线程数不能超过 32")
     cfg["mode"] = str(cfg.get("mode") or "total").strip() if str(cfg.get("mode") or "total").strip() in {"total", "quota", "available"} else "total"
     cfg["target_quota"] = max(1, int(cfg.get("target_quota") or 1))
+    threshold = cfg["auto_start_register_min_quota"]
+    interval = cfg["auto_start_check_interval"]
+    if type(threshold) is not int or threshold < 1:
+        raise ValueError("自动注册最低额度必须为正整数")
+    if type(interval) is not int or not 5 <= interval <= 3600:
+        raise ValueError("自动检查间隔必须为 5 到 3600 秒的整数")
+    if type(cfg["auto_start_register_enabled"]) is not bool:
+        raise ValueError("自动注册开关必须为布尔值")
+    if cfg["mode"] != "quota":
+        cfg["auto_start_register_enabled"] = False
+    if cfg["auto_start_register_enabled"] and cfg["target_quota"] <= threshold:
+        raise ValueError("目标额度必须大于自动注册最低额度")
     cfg["target_available"] = max(1, int(cfg.get("target_available") or 1))
     cfg["check_interval"] = max(1, int(cfg.get("check_interval") or 5))
     cfg["proxy"] = str(cfg.get("proxy") or "").strip()
@@ -166,7 +186,10 @@ class RegisterService:
         self._load_error = ""
         self._auto_restart_at = 0.0
         self._runner: threading.Thread | None = None
-        self._auto_stop_when_target_reached = False
+        self._monitor: threading.Thread | None = None
+        self._monitor_wake = threading.Event()
+        self._cancel_pending = 0
+        self._generation = 0
         self._logs: list[dict] = []
         self._last_running_save_at = 0.0
         self._last_snapshot = ""
@@ -176,10 +199,13 @@ class RegisterService:
         self._config = self._load()
         if not self._load_error:
             openai_register.config.update({key: copy.deepcopy(self._config[key]) for key in ("mail", "proxy", "total", "threads")})
+        if self._config["auto_start_register_enabled"]:
+            # Recheck the live pool before resuming after an unclean shutdown.
+            self._config["enabled"] = False
         if self._config["enabled"]:
             try:
                 self.start()
-            except (ValueError, OSError) as exc:
+            except Exception as exc:
                 self._config["enabled"] = False
                 self._config["stats"]["last_error"] = str(exc)
                 self._append_log(f"自动恢复注册已取消: {exc}", "red")
@@ -191,6 +217,7 @@ class RegisterService:
             cfg["stats"].update(running=0, stopping=False)
             if recovered:
                 cfg["enabled"] = False
+                cfg["auto_start_register_enabled"] = False
                 cfg["stats"]["last_error"] = "注册配置损坏，已从备份恢复；请检查配置后手动启动"
             return cfg
         except (ConfigFileError, ValueError, TypeError) as exc:
@@ -389,51 +416,68 @@ class RegisterService:
                 self._config = previous
                 raise
             openai_register.config.update({k: copy.deepcopy(self._config[k]) for k in ("mail", "proxy", "total", "threads")})
-            self._auto_restart_at = 0.0
+            self._generation += 1
+            self._monitor_wake.set()
             return self.get()
 
-    def start(self, auto_stop_when_target_reached: bool = False) -> dict:
+    def start(self) -> dict:
         with self._lock:
+            if self._cancel_pending:
+                raise ValueError("上一个注册任务仍在停止，请等待结束后重试")
             if self._runner and self._runner.is_alive():
                 if self._stop_event.is_set():
                     raise ValueError("上一个注册任务仍在停止，请等待结束后重试")
                 return self.get()
-            if self._load_error:
-                raise ValueError(f"注册配置读取失败，请恢复 {self._store_file} 后重启服务")
-            mail_provider.validate_config(self._config.get("mail"))
-            self._auto_stop_when_target_reached = bool(auto_stop_when_target_reached)
-            self._config["enabled"] = True
-            self._drop_mail_proxy()
-            self._logs = []
-            self._last_snapshot = ""
-            self._last_snapshot_payload = None
-            self._last_snapshot_json = ""
-            self._last_running_save_at = 0.0
-            self._stop_event.clear()
-            openai_register.reset_cancel()
-            mail_provider.set_cancel_checker(openai_register.ensure_not_cancelled)
-            metrics = self._pool_metrics()
-            self._config["stats"] = {"job_id": uuid.uuid4().hex, "success": 0, "fail": 0, "done": 0, "running": 0, "threads": self._config["threads"], **metrics, "started_at": _now(), "updated_at": _now()}
-            openai_register.config.update({k: copy.deepcopy(self._config[k]) for k in ("mail", "proxy", "total", "threads")})
-            with openai_register.stats_lock:
-                openai_register.stats.update({"done": 0, "success": 0, "fail": 0, "start_time": time.time()})
-            try:
-                self._save()
-            except Exception:
-                self._config["enabled"] = False
-                self._stop_event.set()
-                raise
+            generation = self._generation
+        metrics = self._pool_metrics()
+        with self._lock:
+            if generation != self._generation:
+                raise ValueError("注册配置或任务状态已变更，请刷新后重试")
+            return self._start_locked(metrics)
+
+    def _start_locked(self, metrics: dict) -> dict:
+        if self._load_error:
+            raise ValueError(f"注册配置读取失败，请恢复 {self._store_file} 后重启服务")
+        mail_provider.validate_config(self._config.get("mail"))
+        self._generation += 1
+        self._config["enabled"] = True
+        self._drop_mail_proxy()
+        self._logs = []
+        self._last_snapshot = ""
+        self._last_snapshot_payload = None
+        self._last_snapshot_json = ""
+        self._last_running_save_at = 0.0
+        self._stop_event.clear()
+        openai_register.reset_cancel()
+        mail_provider.set_cancel_checker(openai_register.ensure_not_cancelled)
+        self._config["stats"] = {"job_id": uuid.uuid4().hex, "success": 0, "fail": 0, "done": 0, "running": 0, "threads": self._config["threads"], **metrics, "started_at": _now(), "updated_at": _now()}
+        openai_register.config.update({k: copy.deepcopy(self._config[k]) for k in ("mail", "proxy", "total", "threads")})
+        with openai_register.stats_lock:
+            openai_register.stats.update({"done": 0, "success": 0, "fail": 0, "start_time": time.time()})
+        saved = False
+        try:
+            self._save()
+            saved = True
             self._runner = threading.Thread(target=self._run, daemon=True, name="openai-register")
             self._runner.start()
-            self._append_log(f"注册任务启动，模式={self._config['mode']}，线程数={self._config['threads']}", "yellow")
-            return self.get()
+        except Exception:
+            self._config["enabled"] = False
+            self._stop_event.set()
+            self._runner = None
+            if saved:
+                self._save()
+            raise
+        self._append_log(f"注册任务启动，模式={self._config['mode']}，线程数={self._config['threads']}", "yellow")
+        return self.get()
 
     def stop(self) -> dict:
-        self._stop_event.set()
-        openai_register.cancel_event.set()
-        openai_register.request_cancel()
+        save_error = None
         with self._lock:
-            # A concurrent start may have reset cancellation while holding this lock.
+            self._generation += 1
+            self._monitor_wake.set()
+            if self._config["auto_start_register_enabled"]:
+                self._config["auto_start_register_enabled"] = False
+                self._config["config_revision"] = int(self._config.get("config_revision") or 0) + 1
             self._stop_event.set()
             openai_register.cancel_event.set()
             self._auto_restart_at = time.monotonic() + AUTO_RESTART_COOLDOWN_SECS
@@ -443,44 +487,85 @@ class RegisterService:
             try:
                 self._save()
             except Exception as exc:
-                self._append_log(f"停止状态保存失败，但任务已取消: {exc}", "red")
+                save_error = exc
+                self._append_log(f"停止状态保存失败: {exc}", "red")
             self._append_log("已请求停止注册任务，正在取消当前远端请求", "yellow")
-            return self.get()
-
-    def auto_start_if_quota_low(self, min_quota: int) -> dict:
-        threshold = max(1, int(min_quota or 1))
-        metrics = self._pool_metrics()
-        with self._lock:
-            if time.monotonic() < self._auto_restart_at:
-                return {"started": False, "reason": "failure_cooldown", **metrics}
-            running = bool(self._runner and self._runner.is_alive())
-            if running:
-                self._auto_stop_when_target_reached = True
-                self._bump(save=False, **metrics)
-                return {"started": False, "reason": "running", **metrics}
-            if metrics["current_quota"] >= threshold:
-                # A health/refresh check must not rewrite mailbox configuration.
-                self._bump(save=False, **metrics)
-                return {"started": False, "reason": "quota_enough", **metrics}
+            self._cancel_pending += 1
         try:
-            self.start(auto_stop_when_target_reached=True)
-        except ValueError as exc:
+            openai_register.request_cancel()
+        finally:
             with self._lock:
+                self._cancel_pending -= 1
+        if save_error is not None:
+            raise RuntimeError(f"已取消任务，停止状态保存失败，请重试保存以免重启后恢复监控: {save_error}") from save_error
+        return self.get()
+
+    def start_monitor(self) -> None:
+        with self._lock:
+            if self._monitor and self._monitor.is_alive():
+                return
+            self._monitor_wake = threading.Event()
+            self._monitor = threading.Thread(target=self._monitor_loop, args=(self._monitor_wake,), daemon=True, name="quota-monitor")
+            self._monitor.start()
+
+    def stop_monitor(self) -> None:
+        with self._lock:
+            monitor = self._monitor
+            self._monitor = None
+            self._generation += 1
+            self._monitor_wake.set()
+        if monitor and monitor.is_alive():
+            monitor.join()
+
+    def _monitor_loop(self, wake: threading.Event) -> None:
+        while True:
+            with self._lock:
+                if self._monitor is not threading.current_thread():
+                    return
+                wake.clear()
+                interval = self._config["auto_start_check_interval"] if self._config["auto_start_register_enabled"] else None
+                generation = self._generation
+            if interval is not None:
+                self.auto_start_if_quota_low(generation)
+            wake.wait(interval)
+
+    def auto_start_if_quota_low(self, generation: int) -> None:
+        with self._lock:
+            if generation != self._generation or not self._config["auto_start_register_enabled"]:
+                return
+            if self._cancel_pending or (self._runner and self._runner.is_alive()) or time.monotonic() < self._auto_restart_at:
+                return
+        try:
+            metrics = self._pool_metrics()
+        except Exception as exc:
+            with self._lock:
+                if generation == self._generation:
+                    self._append_log(f"自动检查号池失败，跳过本轮: {exc}", "yellow")
+            return
+        with self._lock:
+            # A save, stop, shutdown or competing start invalidates an in-flight summary.
+            if generation != self._generation:
+                return
+            threshold = self._config["auto_start_register_min_quota"]
+            self._config["stats"].update(metrics)
+            if metrics["current_quota"] >= threshold:
+                return
+            try:
+                self._start_locked(metrics)
+            except Exception as exc:
                 self._auto_restart_at = time.monotonic() + AUTO_RESTART_COOLDOWN_SECS
-                self._bump(save=False, last_error=str(exc))
-            return {"started": False, "reason": "invalid_config", **metrics}
-        self._append_log(
-            f"自动启动注册：当前剩余额度={metrics['current_quota']}，最低额度={threshold}",
-            "yellow",
-        )
-        return {"started": True, "reason": "quota_low", **metrics}
+                self._config["stats"]["last_error"] = str(exc)
+                self._append_log(f"自动启动注册失败: {exc}", "red")
+                return
+            self._append_log(f"自动启动注册：当前剩余额度={metrics['current_quota']}，最低额度={threshold}", "yellow")
 
     def reset(self) -> dict:
+        metrics = self._pool_metrics()
         with self._lock:
             if self._runner and self._runner.is_alive():
                 raise ValueError("注册任务运行或停止中，不能重置")
             self._logs = []
-            self._config["stats"] = {"success": 0, "fail": 0, "done": 0, "running": 0, "threads": self._config["threads"], "elapsed_seconds": 0, "avg_seconds": 0, "success_rate": 0, **self._pool_metrics(), "updated_at": _now()}
+            self._config["stats"] = {"success": 0, "fail": 0, "done": 0, "running": 0, "threads": self._config["threads"], "elapsed_seconds": 0, "avg_seconds": 0, "success_rate": 0, **metrics, "updated_at": _now()}
             with openai_register.stats_lock:
                 openai_register.stats.update({"done": 0, "success": 0, "fail": 0, "start_time": 0.0})
             self._save()
@@ -521,9 +606,11 @@ class RegisterService:
 
     def _pool_metrics(self) -> dict:
         summary = account_service.get_account_summary()
+        if any(type(summary.get(key)) is not int or summary[key] < 0 for key in ("quota", "active")):
+            raise ValueError("号池汇总缺少有效的额度或正常账号数")
         return {
-            "current_quota": int(summary.get("quota") or 0),
-            "current_available": int(summary.get("active") or 0),
+            "current_quota": summary["quota"],
+            "current_available": summary["active"],
         }
 
     def _target_reached(self, cfg: dict, success: int = 0, *, metrics: dict | None = None, log_result: bool = True) -> bool:

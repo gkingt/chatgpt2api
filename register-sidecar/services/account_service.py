@@ -373,7 +373,9 @@ class GoGatewayAccountBridge:
         if resp.status_code < 200 or resp.status_code >= 300:
             raise RuntimeError(f"Go gateway /api/accounts/summary returned HTTP {resp.status_code}")
         data = resp.json()
-        if not isinstance(data, dict) or "active" not in data or "quota" not in data:
+        if not isinstance(data, dict) or any(
+            type(data.get(key)) is not int or data[key] < 0 for key in ("active", "quota")
+        ):
             raise RuntimeError("Go gateway /api/accounts/summary returned invalid payload")
         return {
             "total": int(data.get("total") or 0),

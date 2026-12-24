@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -14,28 +15,28 @@ import (
 )
 
 type Config struct {
-	APIKey         string          `yaml:"api-key" json:"-"`
-	DatabaseURL    string          `yaml:"-" json:"-"`
-	BaseURL        string          `yaml:"base_url" json:"base_url"`
-	Proxy          string          `yaml:"proxy" json:"proxy"`
-	SystemPrompt   string          `yaml:"global_system_prompt" json:"global_system_prompt"`
-	DefaultModel   string          `yaml:"default_upstream_model_name" json:"default_upstream_model_name"`
-	ThinkingEffort string          `yaml:"default_thinking_effort" json:"default_thinking_effort"`
-	ImageModelName string          `yaml:"image_model_name" json:"image_model_name"`
-	Account        AccountSettings `yaml:"account" json:"account"`
-	Image          ImageSettings   `yaml:"image" json:"image"`
-	ProxyRuntime   ProxyRuntime        `yaml:"proxy_runtime" json:"proxy_runtime"`
-	Cache          CacheSettings       `yaml:"chat_completion_cache" json:"chat_completion_cache"`
-	Concurrency    ConcurrencySettings `yaml:"concurrency" json:"concurrency"`
-	MaxUploadMB    int64               `yaml:"max_upload_mb" json:"max_upload_mb"`
+	APIKey             string              `yaml:"api-key" json:"-"`
+	DatabaseURL        string              `yaml:"-" json:"-"`
+	BaseURL            string              `yaml:"base_url" json:"base_url"`
+	Proxy              string              `yaml:"proxy" json:"proxy"`
+	SystemPrompt       string              `yaml:"global_system_prompt" json:"global_system_prompt"`
+	DefaultModel       string              `yaml:"default_upstream_model_name" json:"default_upstream_model_name"`
+	ThinkingEffort     string              `yaml:"default_thinking_effort" json:"default_thinking_effort"`
+	ImageModelName     string              `yaml:"image_model_name" json:"image_model_name"`
+	Account            AccountSettings     `yaml:"account" json:"account"`
+	Image              ImageSettings       `yaml:"image" json:"image"`
+	ProxyRuntime       ProxyRuntime        `yaml:"proxy_runtime" json:"proxy_runtime"`
+	Cache              CacheSettings       `yaml:"chat_completion_cache" json:"chat_completion_cache"`
+	Concurrency        ConcurrencySettings `yaml:"concurrency" json:"concurrency"`
+	MaxUploadMB        int64               `yaml:"max_upload_mb" json:"max_upload_mb"`
 	Port               string              `yaml:"-" json:"-"`
 	Bind               string              `yaml:"-" json:"-"`
 	Version            string              `yaml:"-" json:"-"`
 	RegisterSidecarURL string              `yaml:"-" json:"-"`
 	RegisterAuthKey    string              `yaml:"-" json:"-"`
-	path           string
-	raw            map[string]any
-	mu             sync.RWMutex
+	path               string
+	raw                map[string]any
+	mu                 sync.RWMutex
 }
 
 // 未配置对外生图模型名称时使用的名称
@@ -54,6 +55,13 @@ type ImageSettings struct {
 	PollInitialWaitSeconds float64      `yaml:"poll_initial_wait_secs" json:"poll_initial_wait_secs"`
 	AccountConcurrency     int          `yaml:"account_concurrency" json:"account_concurrency"`
 	AccountRetries         int          `yaml:"account_retries" json:"account_retries"`
+	DownloadRetries        int          `yaml:"download_retries" json:"download_retries"`
+	UploadRetries          int          `yaml:"upload_retries" json:"upload_retries"`
+	DownloadURLRetries     int          `yaml:"download_url_retries" json:"download_url_retries"`
+	SignedURLRefreshes     int          `yaml:"signed_url_refreshes" json:"signed_url_refreshes"`
+	UpstreamRetrySeconds   int          `yaml:"upstream_retry_seconds" json:"upstream_retry_seconds"`
+	RetryBaseDelayMS       int          `yaml:"retry_base_delay_ms" json:"retry_base_delay_ms"`
+	MaxAccountAttempts     int          `yaml:"max_account_attempts" json:"max_account_attempts"`
 	AccountDailyLimit      int          `yaml:"account_daily_limit" json:"account_daily_limit"`
 	CodexModel             string       `yaml:"codex_model" json:"codex_model"`
 	CodexImageModel        string       `yaml:"codex_image_model" json:"codex_image_model"`
@@ -104,12 +112,37 @@ type ConcurrencySettings struct {
 	MaxInflightPerKey int `yaml:"max_inflight_per_key" json:"max_inflight_per_key"`
 }
 
-func Load(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+var imageRetryLimits = map[string]struct{ min, max int }{
+	"download_retries":       {0, 10},
+	"upload_retries":         {0, 10},
+	"download_url_retries":   {0, 10},
+	"signed_url_refreshes":   {0, 5},
+	"upstream_retry_seconds": {0, 120},
+	"retry_base_delay_ms":    {1, 10000},
+	"max_account_attempts":   {1, 100},
+}
+
+func decodeConfig(path string, data []byte) (*Config, error) {
+	cfg := &Config{
+		DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0",
+		path: path, raw: map[string]any{},
+		Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true},
+		Image: ImageSettings{
+			RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10,
+			AccountConcurrency: 3, AccountRetries: 2,
+			DownloadRetries:      3,
+			UploadRetries:        3,
+			DownloadURLRetries:   3,
+			SignedURLRefreshes:   1,
+			UpstreamRetrySeconds: 15,
+			RetryBaseDelayMS:     700,
+			MaxAccountAttempts:   10,
+			CodexModel:           "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500,
+			Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"},
+		},
+		Cache:       CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true},
+		Concurrency: ConcurrencySettings{MaxInflight: 200},
 	}
-	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}, Concurrency: ConcurrencySettings{MaxInflight: 200, MaxInflightPerKey: 0}}
 	if len(data) > 0 {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, err
@@ -118,8 +151,29 @@ func Load(path string) (*Config, error) {
 			return nil, err
 		}
 	}
+	image, _ := cfg.raw["image"].(map[string]any)
+	for key, limit := range imageRetryLimits {
+		if value, exists := image[key]; exists {
+			n, ok := value.(int)
+			if !ok || n < limit.min || n > limit.max {
+				return nil, fmt.Errorf("image_%s 必须是 %d 到 %d 之间的整数", key, limit.min, limit.max)
+			}
+		}
+	}
 	if cfg.ImageModelName == "" {
 		cfg.ImageModelName = defaultImageModelName
+	}
+	return cfg, nil
+}
+
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	cfg, err := decodeConfig(path, data)
+	if err != nil {
+		return nil, err
 	}
 	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
 	if cfg.DatabaseURL == "" {
@@ -181,6 +235,34 @@ func (c *Config) Public() map[string]any {
 	return c.publicLocked()
 }
 
+func (c *Config) ImageSnapshot() ImageSettings {
+	if c == nil {
+		return ImageSettings{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Image
+}
+
+// GenerationSettings keeps model selection and transfer limits consistent
+// while an administrator saves settings during an image request.
+type GenerationSettings struct {
+	Image          ImageSettings
+	DefaultModel   string
+	ThinkingEffort string
+	ImageModelName string
+	BaseURL        string
+}
+
+func (c *Config) GenerationSnapshot() GenerationSettings {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return GenerationSettings{
+		Image: c.Image, DefaultModel: c.DefaultModel, ThinkingEffort: c.ThinkingEffort,
+		ImageModelName: c.ImageModelName, BaseURL: c.BaseURL,
+	}
+}
+
 func (c *Config) CacheSnapshot() CacheSettings {
 	if c == nil {
 		return CacheSettings{}
@@ -211,16 +293,24 @@ func (c *Config) ConcurrencySnapshot() ConcurrencySettings {
 func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	image, _ := c.raw["image"].(map[string]any)
+	values = maps.Clone(values)
+	raw := map[string]any{}
+	maps.Copy(raw, c.raw)
+	image, _ := raw["image"].(map[string]any)
+	image = maps.Clone(image)
 	if image == nil {
 		image = map[string]any{}
 	}
-	account, _ := c.raw["account"].(map[string]any)
+	account, _ := raw["account"].(map[string]any)
+	account = maps.Clone(account)
 	if account == nil {
 		account = map[string]any{}
 	}
 	imageFields := map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_account_concurrency": "account_concurrency", "image_account_retries": "account_retries", "image_account_daily_limit": "account_daily_limit", "image_codex_model": "codex_model", "image_codex_image_model": "codex_image_model", "image_min_free_mb": "min_free_mb"}
 	accountFields := map[string]string{"refresh_account_interval_minute": "refresh_interval_minute", "auto_remove_invalid_accounts": "auto_remove_invalid", "remove_conversation_after_result": "remove_conversation_after_result"}
+	for key := range imageRetryLimits {
+		imageFields["image_"+key] = key
+	}
 	for field, key := range imageFields {
 		if value, ok := values[field]; ok {
 			image[key] = value
@@ -235,6 +325,8 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	}
 	if value, ok := values["image_storage"]; ok {
 		if storage, ok := value.(map[string]any); ok {
+			storage = maps.Clone(storage)
+			value = storage
 			previous, _ := image["storage"].(map[string]any)
 			if storage["webdav_password"] == nil || storage["webdav_password"] == "" {
 				storage["webdav_password"] = previous["webdav_password"]
@@ -244,26 +336,27 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 		image["storage"] = value
 		delete(values, "image_storage")
 	}
-	c.raw["image"], c.raw["account"] = image, account
+	raw["image"], raw["account"] = image, account
 	for key, value := range values {
 		if key != "api-key" {
 			if key == "proxy_runtime" {
 				value = preserveClearance(c.raw[key], value)
 			}
-			c.raw[key] = value
+			raw[key] = value
 		}
 	}
-	data, err := yaml.Marshal(c.raw)
+	data, err := yaml.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	current, err := decodeConfig(c.path, data)
 	if err != nil {
 		return nil, err
 	}
 	if err := os.WriteFile(c.path, data, 0600); err != nil {
 		return nil, err
 	}
-	var current Config
-	if err := yaml.Unmarshal(data, &current); err != nil {
-		return nil, err
-	}
+	c.raw = current.raw
 	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.Account, c.Image, c.ProxyRuntime, c.Cache = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, current.Account, current.Image, current.ProxyRuntime, current.Cache
 	if _, ok := c.raw["concurrency"]; ok {
 		c.Concurrency = current.Concurrency
@@ -271,9 +364,6 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	c.ImageModelName = current.ImageModelName
 	if current.MaxUploadMB > 0 {
 		c.MaxUploadMB = current.MaxUploadMB
-	}
-	if c.ImageModelName == "" {
-		c.ImageModelName = defaultImageModelName
 	}
 	return c.publicLocked(), nil
 }
@@ -289,6 +379,13 @@ func (c *Config) publicLocked() map[string]any {
 	result["image_poll_initial_wait_secs"] = c.Image.PollInitialWaitSeconds
 	result["image_account_concurrency"] = c.Image.AccountConcurrency
 	result["image_account_retries"] = c.Image.AccountRetries
+	result["image_download_retries"] = c.Image.DownloadRetries
+	result["image_upload_retries"] = c.Image.UploadRetries
+	result["image_download_url_retries"] = c.Image.DownloadURLRetries
+	result["image_signed_url_refreshes"] = c.Image.SignedURLRefreshes
+	result["image_upstream_retry_seconds"] = c.Image.UpstreamRetrySeconds
+	result["image_retry_base_delay_ms"] = c.Image.RetryBaseDelayMS
+	result["image_max_account_attempts"] = c.Image.MaxAccountAttempts
 	result["image_account_daily_limit"] = c.Image.AccountDailyLimit
 	result["image_codex_model"] = c.Image.CodexModel
 	result["image_codex_image_model"] = c.Image.CodexImageModel

@@ -2,44 +2,81 @@ package upstream
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/url"
 	"time"
 )
 
-// retryTransient re-runs fn until it succeeds, giving up when the failure is not
-// transient or the wall clock budget is exhausted. The upstream link drops in
-// bursts that can outlast a fixed attempt count, so callers budget by time.
-func retryTransient(ctx context.Context, budget time.Duration, fn func() error) error {
-	return retryWithBudget(ctx, budget, 1, fn)
+// File transfers are bounded by count, including when one slow read outlasts
+// the time window used for conversation preparation and polling.
+type retryPolicy struct {
+	maxRetries int
+	window     time.Duration
+	baseDelay  time.Duration
+	stage      string
+	log        func(string)
 }
 
-func retryWithBudget(ctx context.Context, budget time.Duration, minAttempts int, fn func() error) error {
-	deadline := time.Now().Add(budget)
+func retryTransient(ctx context.Context, budget time.Duration, fn func() error) error {
+	return retryPolicy{window: budget, baseDelay: upstreamRetryBaseDelay}.run(ctx, fn)
+}
+
+func (p retryPolicy) run(ctx context.Context, fn func() error) error {
+	deadline := time.Now().Add(p.window)
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		err := fn()
-		if err == nil {
-			return nil
-		}
-		if !isTransientUpstreamError(err) || (attempt+1 >= minAttempts && !time.Now().Before(deadline)) {
+		if !isTransientUpstreamError(err) {
 			return err
 		}
-		delay := min(upstreamRetryBaseDelay*time.Duration(attempt+1), time.Duration(upstreamRetryMaxDelaySeconds*float64(time.Second)))
+		delay := min(p.baseDelay*time.Duration(attempt+1), 10*time.Second)
+		if p.window > 0 {
+			if time.Until(deadline) <= delay {
+				return err
+			}
+		} else if attempt >= p.maxRetries {
+			return err
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(delay):
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if p.window > 0 && !time.Now().Before(deadline) {
+			return err
+		}
+		if p.log != nil {
+			count := fmt.Sprint(attempt + 1)
+			if p.maxRetries > 0 {
+				count = fmt.Sprintf("%d/%d", attempt+1, p.maxRetries)
+			}
+			p.log(fmt.Sprintf("%s失败（%s），第 %s 次重试", p.stage, retryReason(err), count))
+		}
 	}
 }
 
-// Keep the normal retry window for short proxy outages. A single image transfer
-// can outlast it before returning unexpected EOF, so allow two more attempts.
-func retryImageTransfer[T any](ctx context.Context, fn func() (T, error)) (T, error) {
-	const budget = time.Duration(upstreamRetryBudgetSeconds * float64(time.Second))
+// Avoid recording signed URLs or upstream response bodies in progress events.
+func retryReason(err error) string {
+	var status *UpstreamHTTPError
+	if errors.As(err, &status) {
+		return fmt.Sprintf("HTTP %d", status.StatusCode)
+	}
+	var transport *url.Error
+	if errors.As(err, &transport) {
+		err = transport.Err
+	}
+	return err.Error()
+}
+
+func retryImageTransfer[T any](ctx context.Context, policy retryPolicy, fn func() (T, error)) (T, error) {
 	var value T
-	err := retryWithBudget(ctx, budget, 3, func() error {
+	err := policy.run(ctx, func() error {
 		result, err := fn()
 		if err == nil {
 			value = result

@@ -2978,11 +2978,22 @@ Alpine.data("logs", () => {
 });
 
 /* ---------- 页面：settings ---------- */
+const IMAGE_RETRY_FIELDS = [
+  { key: "image_download_retries", label: "图片下载重试", desc: "传输中断时重新下载同一张图片。", unit: "次", min: 0, max: 10 },
+  { key: "image_upload_retries", label: "参考图上传重试", desc: "上传中断时重新发送同一份文件。", unit: "次", min: 0, max: 10 },
+  { key: "image_download_url_retries", label: "获取下载地址重试", desc: "获取图片下载地址失败时的最大重试次数。", unit: "次", min: 0, max: 10 },
+  { key: "image_signed_url_refreshes", label: "下载签名刷新", desc: "图片地址返回 401 或 403 时重新获取地址的次数。", unit: "次", min: 0, max: 5 },
+  { key: "image_upstream_retry_seconds", label: "上游接口重试窗口", desc: "网页生图准备与轮询遇到临时故障时，允许重试的时长。", unit: "秒", min: 0, max: 120 },
+  { key: "image_retry_base_delay_ms", label: "重试基础间隔", desc: "首次重试前的等待时间，之后逐次增加，最长 10 秒。", unit: "毫秒", min: 1, max: 10000 },
+  { key: "image_account_retries", label: "失败换号重试", desc: "普通故障时允许更换账号的次数，0 表示关闭。", unit: "次", min: 0 },
+  { key: "image_max_account_attempts", label: "限流最大尝试账号数", desc: "包含首次使用的账号，设为 1 时遇到限流即停止。", unit: "个", min: 1, max: 100 },
+];
+
 /** 左侧分组：保存时只提交有改动的分组字段，服务端按字段合并。 */
 const SETTING_TABS = [
   { key: "global", label: "全局设置", fields: ["image_model_name", "default_upstream_model_name", "default_thinking_effort", "image_codex_model", "image_codex_image_model", "global_system_prompt"] },
   { key: "account", label: "账号维护", fields: ["refresh_account_interval_minute", "auto_remove_invalid_accounts"] },
-  { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "image_account_daily_limit", "remove_conversation_after_result"] },
+  { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "image_poll_timeout_secs", "image_account_concurrency", "image_account_daily_limit", "remove_conversation_after_result", ...IMAGE_RETRY_FIELDS.map((item) => item.key)] },
   { key: "storage", label: "图片存储", fields: ["image_storage"] },
   { key: "proxy", label: "网络代理", fields: ["proxy"] },
   { key: "clearance", label: "FlareSolverr", fields: ["proxy_runtime"] },
@@ -3005,9 +3016,9 @@ Alpine.data("settings", () => ({
     { key: "image_retention_days", label: "图片保存时长", desc: "超过该天数的本机、WebDAV 及上传参考图会自动清理。", unit: "天" },
     { key: "image_poll_timeout_secs", label: "图片轮询超时", desc: "等待单次图片生成结果的最长时间。", unit: "秒" },
     { key: "image_account_concurrency", label: "单账号图片并发", desc: "同一账号同时进行的图片任务数量上限。", unit: "个" },
-    { key: "image_account_retries", label: "失败换号重试", desc: "生图失败（内容违规除外）时更换账号重试的次数，0 为不重试。", unit: "次" },
     { key: "image_account_daily_limit", label: "单号每日生图软上限", desc: "按北京时间自然日统计的保护上限，0 表示不限制（推荐，由上游真实反馈动态冷却）。", unit: "张" },
   ],
+  retryNumbers: IMAGE_RETRY_FIELDS,
   clearanceNumbers: [
     { key: "timeout_sec", label: "获取超时", desc: "单次获取通行凭证允许等待的最长时间。" },
     { key: "refresh_interval", label: "刷新间隔", desc: "通行凭证自动重新获取的间隔。" },
@@ -3040,6 +3051,7 @@ Alpine.data("settings", () => ({
   },
 
   isDirty(tab) {
+    if (!this.config || !this.saved) return false;
     return SETTING_TABS.find((item) => item.key === tab).fields.some((key) => JSON.stringify(this.config[key]) !== JSON.stringify(this.saved[key]));
   },
 
@@ -3055,6 +3067,14 @@ Alpine.data("settings", () => ({
   async save() {
     const fields = SETTING_TABS.filter((item) => this.isDirty(item.key)).flatMap((item) => item.fields);
     if (!fields.length) return;
+    for (const item of IMAGE_RETRY_FIELDS) {
+      if (!fields.includes(item.key)) continue;
+      const value = this.config[item.key];
+      if (!Number.isSafeInteger(value) || value < item.min || value > (item.max ?? Infinity)) {
+        const range = item.max == null ? "非负" : `${item.min} 至 ${item.max} 之间的`;
+        throw new Error(`${item.label}须为${range}整数`);
+      }
+    }
     const { config } = await api("/api/settings", { method: "POST", body: Object.fromEntries(fields.map((key) => [key, this.config[key]])) });
     fields.forEach((key) => {
       this.config[key] = config[key];
@@ -3391,6 +3411,7 @@ Alpine.data("register", () => {
     offline: false,
     offlineMessage: "",
     streamConnected: false,
+    monitoring: false,
     autoScroll: true,
 
     get stats() {
@@ -3406,6 +3427,7 @@ Alpine.data("register", () => {
       if (this.offline) return { text: "旁路未连接", cls: "badge-warning" };
       if (this.stopping) return { text: "停止中", cls: "badge-warning" };
       if (this.running) return { text: "运行中", cls: "badge-success" };
+      if (this.monitoring) return { text: "额度监控中", cls: "badge-success" };
       return { text: "已停止", cls: "badge-neutral" };
     },
 
@@ -3460,6 +3482,10 @@ Alpine.data("register", () => {
     applyRemote(remote, { forceForm = false } = {}) {
       if (!remote || typeof remote !== "object") return;
       const cloned = structuredClone(remote);
+      cloned.auto_start_register_enabled ??= false;
+      cloned.auto_start_register_min_quota ??= 100;
+      cloned.auto_start_check_interval ??= 30;
+      this.monitoring = cloned.mode === "quota" && cloned.auto_start_register_enabled;
       if (!cloned.mail) cloned.mail = { request_timeout: 30, wait_timeout: 120, wait_interval: 3, providers: [] };
       if (!Array.isArray(cloned.mail.providers)) cloned.mail.providers = [];
       latestSnapshot = structuredClone(cloned);
@@ -3528,6 +3554,15 @@ Alpine.data("register", () => {
       this.dirty = true;
     },
 
+    setMonitor(enabled) {
+      if (this.config.auto_start_register_enabled === enabled) return;
+      this.config.auto_start_register_enabled = enabled;
+      if (enabled && this.config.target_quota === 100 && this.config.auto_start_register_min_quota === 100) {
+        this.config.target_quota = 300;
+      }
+      this.markDirty();
+    },
+
     discard() {
       if (!latestSnapshot) return;
       this.config = structuredClone(latestSnapshot);
@@ -3582,8 +3617,22 @@ Alpine.data("register", () => {
       if (!this.config || this.running) return;
       this.busy = "save";
       try {
+        const monitor = this.config.mode === "quota" && this.config.auto_start_register_enabled;
+        const threshold = this.config.auto_start_register_min_quota;
+        const interval = this.config.auto_start_check_interval;
+        if (monitor) {
+          if (!Number.isSafeInteger(threshold) || threshold < 1 || !Number.isSafeInteger(this.config.target_quota) || threshold >= this.config.target_quota) {
+            throw new Error("触发额度下限和目标总剩余额度须为正整数，且下限须小于目标");
+          }
+          if (!Number.isSafeInteger(interval) || interval < 5 || interval > 3600) {
+            throw new Error("待机检查间隔须为 5 至 3600 秒之间的整数");
+          }
+        }
         const body = {
           config_revision: this.config.config_revision,
+          auto_start_register_enabled: monitor,
+          auto_start_register_min_quota: monitor ? threshold : undefined,
+          auto_start_check_interval: monitor ? interval : undefined,
           mode: this.config.mode,
           total: Number(this.config.total) || 1,
           target_quota: Number(this.config.target_quota) || 1,
@@ -3609,13 +3658,14 @@ Alpine.data("register", () => {
     },
 
     async toggle() {
+      const stop = this.running;
       if (this.dirty && !this.running) {
         await this.save();
-        if (this.dirty) return;
+        if (this.dirty || this.running) return;
       }
       this.busy = "toggle";
       try {
-        const path = this.running ? "/api/register/stop" : "/api/register/start";
+        const path = stop ? "/api/register/stop" : "/api/register/start";
         const res = await api(path, { method: "POST" });
         this.applyRemote(res.register, { forceForm: !this.dirty });
       } catch (error) {

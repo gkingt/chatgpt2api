@@ -79,6 +79,7 @@ func setupAccountMemoryEnv(t *testing.T, backendURL, oauthURL string) *accountMe
 	proxySvc := service.NewProxyService(cfg)
 	accountSvc := service.NewAccountService(repo, proxySvc).WithUpstreamBaseURLs(backendURL, oauthURL)
 	authSvc := service.NewAuthService(repo, cfg.APIKey)
+	t.Cleanup(func() { _ = authSvc.Close(context.Background()) })
 
 	engine := gin.New()
 	admin := engine.Group("/api", Identity(authSvc), Admin)

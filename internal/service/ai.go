@@ -390,6 +390,10 @@ func (s *AIService) StoreProtocol(key string, stream bool, value any) {
 
 // generateImage 选一个账号生成一张图；accountSwitched 表示因账号限流/上传429/401需切换其他账号，retryable 表示换号重试可能成功。
 func (s *AIService) generateImage(ctx context.Context, request ImageRequest, callLog *CallLog, index int, excludedIDs []int64) (ImageResult, int64, bool, bool, error) {
+	return s.generateImageWithSettings(ctx, request, callLog, index, excludedIDs, s.config.GenerationSnapshot())
+}
+
+func (s *AIService) generateImageWithSettings(ctx context.Context, request ImageRequest, callLog *CallLog, index int, excludedIDs []int64, settings config.GenerationSettings) (ImageResult, int64, bool, bool, error) {
 	needUpload := len(request.Images) > 0
 	lease, err := s.accounts.AcquireImageLease(ctx, callLog.identity.Routes, callLog.identity.Plans, needUpload, excludedIDs)
 	if err != nil {
@@ -425,12 +429,12 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 			encoded = append(encoded, base64.StdEncoding.EncodeToString(image))
 		}
 		callLog.Add("请求 Codex 图片生成", map[string]any{"position": index})
-		data, err = chatgpt.NewCodexAPI(activeToken, chatgpt.CodexBaseURL, lease.Proxy, s.proxy).WithAccountID(lease.AccountIDHeader).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
+		data, err = chatgpt.NewCodexAPI(activeToken, chatgpt.CodexBaseURL, lease.Proxy, s.proxy).WithAccountID(lease.AccountIDHeader).StartImageGen(ctx, request.Prompt, settings.Image.CodexModel, settings.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
 		if err != nil && invalidTokenError(err) {
 			refreshed, authFailed, refreshErr := s.accounts.RefreshTokenAfter401(ctx, lease)
 			if refreshErr == nil && refreshed != "" && refreshed != activeToken {
 				activeToken = refreshed
-				data, err = chatgpt.NewCodexAPI(activeToken, chatgpt.CodexBaseURL, lease.Proxy, s.proxy).WithAccountID(lease.AccountIDHeader).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
+				data, err = chatgpt.NewCodexAPI(activeToken, chatgpt.CodexBaseURL, lease.Proxy, s.proxy).WithAccountID(lease.AccountIDHeader).StartImageGen(ctx, request.Prompt, settings.Image.CodexModel, settings.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
 			} else if authFailed {
 				s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
 				imageErr := newImageError(err)
@@ -489,15 +493,22 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 			}
 			return msg
 		}
-		client := chatgpt.NewOpenAIBackendAPI(activeToken, lease.Proxy, s.proxy, s.config).WithAccountID(lease.AccountIDHeader)
+		newClient := func(token string) *chatgpt.OpenAIBackendAPI {
+			return chatgpt.NewBackendWithSettings(token, lease.Proxy, s.proxy, settings).
+				WithAccountID(lease.AccountIDHeader).
+				WithImageRetries(func(message string) {
+					callLog.Add(message, map[string]any{"position": index})
+				})
+		}
+		client := newClient(activeToken)
 		defer func() {
 			if client != nil {
 				client.Close()
 			}
 		}()
-		callLog.Add("请求上游对话", map[string]any{"position": index, "model": s.config.DefaultModel})
+		callLog.Add("请求上游对话", map[string]any{"position": index, "model": settings.DefaultModel})
 		policyText := strings.Builder{}
-		conversationID, err = client.StartConversation(ctx, []map[string]any{buildMessage()}, s.config.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
+		conversationID, err = client.StartConversation(ctx, []map[string]any{buildMessage()}, settings.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
 			policyText.WriteString(value)
 			return nil
 		})
@@ -506,9 +517,9 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 			if refreshErr == nil && refreshed != "" && refreshed != activeToken {
 				activeToken = refreshed
 				client.Close()
-				client = chatgpt.NewOpenAIBackendAPI(activeToken, lease.Proxy, s.proxy, s.config).WithAccountID(lease.AccountIDHeader)
+				client = newClient(activeToken)
 				policyText.Reset()
-				conversationID, err = client.StartConversation(ctx, []map[string]any{buildMessage()}, s.config.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
+				conversationID, err = client.StartConversation(ctx, []map[string]any{buildMessage()}, settings.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
 					policyText.WriteString(value)
 					return nil
 				})
@@ -600,8 +611,11 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 				ids, err = client.PollImages(ctx, conversationID)
 			}
 			if err == nil {
-				callLog.Add("获取到上游图片", map[string]any{"conversation_id": conversationID, "image_ids": ids, "position": index})
+				callLog.Add("已获取图片 ID，开始下载图片", map[string]any{"conversation_id": conversationID, "image_ids": ids, "position": index})
 				data, err = client.Download(ctx, conversationID, ids[0])
+				if err == nil {
+					callLog.Add("图片下载成功", map[string]any{"position": index, "bytes": len(data)})
+				}
 			} else if policyText.Len() > 0 {
 				// 未知助手文案经过完整轮询后仍无图片，返回原文本但不盲目重复生图
 				imageErr := &ImageError{Err: errors.New(policyText.String()), Status: http.StatusBadGateway, Type: "server_error", Code: "upstream_error", ConversationID: conversationID, AccountEmail: email}
@@ -617,7 +631,7 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	}
 	stored, err := s.images.Save(ctx, data, request.BaseURL, request.Prompt)
 	if err != nil {
-		imageErr := newImageError(err)
+		imageErr := newImageError(fmt.Errorf("保存图片: %w", err))
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
 		return ImageResult{}, lease.AccountID, false, false, imageErr
 	}
@@ -633,11 +647,12 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 }
 
 func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *CallLog) ([]ImageResult, error) {
+	settings := s.config.GenerationSnapshot()
 	if request.Model == "" || request.Model == "auto" {
-		request.Model = s.config.ImageModelName
+		request.Model = settings.ImageModelName
 	}
-	if !s.IsImageModel(request.Model) {
-		err := newImageError(fmt.Errorf("unsupported image model, supported models: %s", s.config.ImageModelName))
+	if request.Model != settings.ImageModelName {
+		err := newImageError(fmt.Errorf("unsupported image model, supported models: %s", settings.ImageModelName))
 		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 		return nil, err
 	}
@@ -646,10 +661,15 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 		return nil, err
 	}
-	if s.config.BaseURL != "" {
-		request.BaseURL = s.config.BaseURL
+	if settings.BaseURL != "" {
+		request.BaseURL = settings.BaseURL
 	}
 	request.Images = applyMasks(request.Images, request.Masks)
+	image := settings.Image
+	maxAccountAttempts := image.MaxAccountAttempts
+	if maxAccountAttempts < 1 {
+		maxAccountAttempts = 10
+	}
 	results := make([]ImageResult, request.Count)
 	errs := make(chan error, request.Count)
 	var wait sync.WaitGroup
@@ -659,12 +679,11 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 			defer wait.Done()
 			excludedIDs := []int64{}
 			excludedSet := map[int64]bool{}
-			accountSwitches := 0
+			limited := false
 			transientAttempts := 0
-			maxAccountSwitches := max(10, s.config.Image.AccountRetries+1)
 			var lastLimitErr *ImageError
 			for {
-				result, accountID, accountSwitched, retryable, err := s.generateImage(ctx, request, callLog, index, excludedIDs)
+				result, accountID, accountSwitched, retryable, err := s.generateImageWithSettings(ctx, request, callLog, index, excludedIDs, settings)
 				if err == nil {
 					results[index] = result
 					return
@@ -684,16 +703,16 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 					errs <- err
 					return
 				}
+				limited = limited || accountSwitched
+				if limited && len(excludedIDs) >= maxAccountAttempts {
+					errs <- err
+					return
+				}
 				if accountSwitched {
-					accountSwitches++
-					if accountSwitches >= maxAccountSwitches {
-						errs <- err
-						return
-					}
-					callLog.Add("账号限流切换其他账号重试", map[string]any{"position": index, "switch": accountSwitches, "error": err.Error()})
+					callLog.Add("账号限流切换其他账号重试", map[string]any{"position": index, "switch": len(excludedIDs), "max_attempts": maxAccountAttempts, "error": err.Error()})
 					continue
 				}
-				if transientAttempts >= s.config.Image.AccountRetries {
+				if transientAttempts >= image.AccountRetries {
 					errs <- err
 					return
 				}
@@ -721,7 +740,9 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	return results, nil
 }
 
-func (s *AIService) IsImageModel(model string) bool { return model == s.config.ImageModelName }
+func (s *AIService) IsImageModel(model string) bool {
+	return model == s.config.GenerationSnapshot().ImageModelName
+}
 
 func newImageError(err error) *ImageError {
 	var imageErr *ImageError

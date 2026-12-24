@@ -1596,6 +1596,13 @@
                 <div class="setting-text"><div class="setting-name">任务结束后移除本地对话</div><p class="setting-desc">图片任务完成、失败或超时后，隐藏对应的对话记录。</p></div>
                 <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': config.remove_conversation_after_result === value }" @click="config.remove_conversation_after_result = value" x-text="label"></button></template></div>
               </div>
+              <h3 class="settings-title">重试策略</h3>
+              <template x-for="item in retryNumbers" :key="item.key">
+                <div class="setting-row">
+                  <div class="setting-text"><label class="setting-name" :for="item.key" x-text="item.label"></label><p class="setting-desc" x-text="item.desc"></p></div>
+                  <label class="input input-sm"><input type="number" :id="item.key" :min="item.min" :max="item.max" x-model.number="config[item.key]"><span class="text-subtle" x-text="item.unit"></span></label>
+                </div>
+              </template>
             </div>
 
             <!-- 图片存储 -->
@@ -1734,18 +1741,18 @@
           <button type="button" class="btn btn-sm" :disabled="loading" @click="refresh()">
             <ui-icon name="refresh-cw" class="icon-sm" :class="{ spin: loading }"></ui-icon>刷新
           </button>
-          <button type="button" class="btn btn-sm" :disabled="offline || running || busy" @click="reset()">
+          <button type="button" class="btn btn-sm" :disabled="offline || running || Boolean(busy)" @click="reset()">
             <ui-icon name="rotate-ccw" class="icon-sm"></ui-icon>重置进度
           </button>
-          <button type="button" class="btn btn-sm" x-show="dirty && !running" x-cloak :disabled="busy" @click="discard()">撤销</button>
+          <button type="button" class="btn btn-sm" x-show="dirty && !running" x-cloak :disabled="Boolean(busy)" @click="discard()">撤销</button>
           <button type="button" class="btn btn-sm" :disabled="offline || running || busy || !dirty" @click="save()">
             <span class="loading loading-spinner loading-xs" x-show="busy === 'save'"></span>
             <ui-icon name="save" class="icon-sm" x-show="busy !== 'save'"></ui-icon>保存配置
           </button>
-          <button type="button" class="btn btn-sm" :class="running ? 'btn-error btn-soft' : 'btn-primary'" :disabled="offline || busy === 'toggle'" @click="toggle()">
+          <button type="button" class="btn btn-sm" :class="running ? 'btn-error btn-soft' : 'btn-primary'" :disabled="!config || offline || busy || stopping" @click="toggle()">
             <span class="loading loading-spinner loading-xs" x-show="busy === 'toggle'"></span>
             <ui-icon :name="running ? 'circle-stop' : 'play'" class="icon-sm" x-show="busy !== 'toggle'"></ui-icon>
-            <span x-text="running ? (stopping ? '停止中' : '停止注册') : '启动注册'"></span>
+            <span x-text="running ? (stopping ? '停止中' : monitoring ? '停止注册并关闭监控' : '停止注册') : '启动注册'"></span>
           </button>
         </div>
       </div>
@@ -1805,7 +1812,7 @@
                   <div class="setting-row">
                     <div class="setting-text">
                       <div class="setting-name">目标模式</div>
-                      <p class="setting-desc">按本次数量停止，或按号池可用账号/额度自动补充。</p>
+                      <p class="setting-desc">选择注册任务的停止条件。</p>
                     </div>
                     <div class="tabs tabs-box tabs-sm segmented">
                       <template x-for="[value, label] in modes" :key="value">
@@ -1832,8 +1839,32 @@
                       <input type="number" min="1" max="32" class="input input-sm" x-model.number="config.threads" :disabled="running" @input="markDirty()">
                     </div>
                     <div class="field">
-                      <label class="field-label">检查间隔（秒）</label>
+                      <label class="field-label">运行中检查间隔（秒）</label>
                       <input type="number" min="1" class="input input-sm" x-model.number="config.check_interval" :disabled="running" @input="markDirty()">
+                    </div>
+                  </div>
+
+                  <div class="vstack vstack-md" x-show="config.mode === 'quota'">
+                    <div class="setting-row">
+                      <div class="setting-text">
+                        <div class="setting-name">低额度自动启动</div>
+                        <p class="setting-desc">保存后持续监控可用总额度。低于下限时启动，达到目标后待机。手动停止会关闭监控。</p>
+                      </div>
+                      <div class="tabs tabs-box tabs-sm segmented" role="group" aria-label="低额度自动启动">
+                        <template x-for="[value, label] in [[true, '开启'], [false, '关闭']]" :key="label">
+                          <button type="button" class="tab" :class="{ 'tab-active': config.auto_start_register_enabled === value }" :aria-pressed="config.auto_start_register_enabled === value" :disabled="running || Boolean(busy)" @click="setMonitor(value)" x-text="label"></button>
+                        </template>
+                      </div>
+                    </div>
+                    <div class="grid grid-2" x-show="config.auto_start_register_enabled">
+                      <label class="field">
+                        <span class="field-label">触发额度下限</span>
+                        <input type="number" min="1" :max="config.target_quota - 1" class="input input-sm" x-model.number="config.auto_start_register_min_quota" :disabled="running" @input="markDirty()">
+                      </label>
+                      <label class="field">
+                        <span class="field-label">待机检查间隔（秒）</span>
+                        <input type="number" min="5" max="3600" class="input input-sm" x-model.number="config.auto_start_check_interval" :disabled="running" @input="markDirty()">
+                      </label>
                     </div>
                   </div>
 
@@ -1967,7 +1998,7 @@
                   <template x-if="!logs.length">
                     <div class="empty">
                       <ui-icon name="scroll-text"></ui-icon>
-                      <span>暂无注册日志，点击右上角「启动注册」开始任务。</span>
+                      <span x-text="monitoring ? '正在监控可用总额度' : '暂无注册日志'"></span>
                     </div>
                   </template>
                   <template x-for="(entry, i) in logs" :key="i + '-' + (entry.time || '')">

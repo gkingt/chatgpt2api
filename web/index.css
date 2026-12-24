@@ -319,8 +319,26 @@ ui-icon.icon-lg {
   height: 20px;
 }
 
-.spin {
+/* 使用边框绘制加载环，避免 SVG 遮罩失效时露出实心方块。 */
+.loading.loading-spinner {
+  box-sizing: border-box;
+  background: transparent;
+  -webkit-mask: none;
+  mask: none;
+  border: calc(2 * var(--border)) solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+}
+
+.spin,
+.loading.loading-spinner {
   animation: spin 1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loading.loading-spinner {
+    animation: none;
+  }
 }
 
 @keyframes spin {

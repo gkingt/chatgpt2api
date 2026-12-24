@@ -73,6 +73,20 @@ image:
   account_concurrency: 3
   # 生图失败（非内容违规）时更换账号重试的次数
   account_retries: 2
+  # 图片下载重试次数，范围 0–10
+  download_retries: 3
+  # 图片上传重试次数，范围 0–10
+  upload_retries: 3
+  # 获取下载链接的重试次数，范围 0–10
+  download_url_retries: 3
+  # 签名链接刷新次数，范围 0–5
+  signed_url_refreshes: 1
+  # 上游重试时间（秒），范围 0–120
+  upstream_retry_seconds: 15
+  # 重试基础延迟（毫秒），范围 1–10000
+  retry_base_delay_ms: 700
+  # 单次任务最多尝试的账号次数，范围 1–100
+  max_account_attempts: 10
   # 单账号每日生图软上限（按北京时间自然日统计，0 表示不限制，由上游反馈动态冷却）
   account_daily_limit: 0
   # Codex 线路生图使用的模型
