@@ -83,14 +83,10 @@ var transientFragments = []string{
 // isTransientUpstreamError reports whether retrying the same request is
 // likely to succeed.
 func isTransientUpstreamError(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
 		return true
 	}
 	var httpErr *UpstreamHTTPError
@@ -101,6 +97,19 @@ func isTransientUpstreamError(err error) bool {
 		return httpErr.StatusCode >= 500
 	}
 	message := strings.ToLower(err.Error())
+	// tls-client reports CONNECT failures as text, sometimes wrapped in a
+	// net.Error. Check the status first so proxy authentication failures stop.
+	if _, status, ok := strings.Cut(message, "proxy responded with non 200 code: "); ok {
+		code, _, _ := strings.Cut(status, " ")
+		return code == "429" || code == "502" || code == "503" || code == "504"
+	}
+	if strings.Contains(message, "proxyconnect") {
+		return !strings.Contains(message, "proxy authentication required") && !strings.Contains(message, "407")
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
 	for _, fragment := range transientFragments {
 		if strings.Contains(message, fragment) {
 			return true

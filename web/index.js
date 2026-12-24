@@ -2902,7 +2902,11 @@ Alpine.data("logs", () => {
     status: (log) => LOG_STATUS[log.detail.status],
     urls: (log) => log.detail.urls ?? [],
     thumb: (url) => url.replace("/images/", "/image-thumbnails/"),
-    duration: (log) => log.detail.status === "running" ? Date.now() - dayjs(log.detail.started_at).valueOf() : log.detail.duration_ms,
+    duration(log) {
+      if (log.detail.status !== "running") return log.detail.duration_ms;
+      const started = Date.parse(log.time);
+      return Number.isFinite(started) ? Math.max(0, Date.now() - started) : log.detail.duration_ms ?? 0;
+    },
 
     init() {
       this.load();

@@ -38,6 +38,7 @@ services:
       - ./config.yaml:/app/config.yaml
     environment:
       GIN_MODE: ${GIN_MODE:-release}
+      TZ: ${TZ:-Asia/Shanghai}
       # 留空时回退读取 config.yaml 中的 api-key，避免硬编码默认密钥覆盖已有配置
       CHATGPT2API_AUTH_KEY: ${CHATGPT2API_AUTH_KEY:-}
       # 200 并发生产推荐 PostgreSQL；如需单机轻量 SQLite 可设为 sqlite:///app/data/chatgpt2api.db

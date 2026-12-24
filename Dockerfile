@@ -24,6 +24,7 @@ COPY VERSION ./
 COPY config.example.yaml ./config.yaml
 
 ENV PORT=80
+ENV TZ=Asia/Shanghai
 EXPOSE 80
 
 CMD ["./chatgpt2api"]

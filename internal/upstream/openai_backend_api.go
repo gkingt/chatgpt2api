@@ -119,6 +119,19 @@ func (u *OpenAIBackendAPI) tlsClient(resource bool) (tls_client.HttpClient, erro
 	return client, nil
 }
 
+// Only evict the failed client. Another request may already have replaced it.
+func (u *OpenAIBackendAPI) discardClient(client tls_client.HttpClient) {
+	u.clientMu.Lock()
+	if u.resourceClient == client {
+		u.resourceClient = nil
+	}
+	if u.apiClient == client {
+		u.apiClient = nil
+	}
+	u.clientMu.Unlock()
+	client.CloseIdleConnections()
+}
+
 // Close 主动释放当前会话持有的空闲代理隧道连接，避免后台 HTTP/2 读循环残留。
 func (u *OpenAIBackendAPI) Close() {
 	u.clientMu.Lock()
@@ -530,28 +543,23 @@ func (u *OpenAIBackendAPI) Upload(ctx context.Context, data []byte, width int, h
 	if uploadURL == "" || fileID == "" {
 		return nil, errors.New("upstream file upload metadata is incomplete")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, bytes.NewReader(data))
+	// Only replay the PUT to this blob. Creating and finalizing the file are POSTs.
+	_, err = retryImageTransfer(ctx, func() ([]byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", contentType)
+		req.Header.Set("x-ms-blob-type", "BlockBlob")
+		req.Header.Set("x-ms-version", "2020-04-08")
+		req.Header.Set("Origin", u.baseURL)
+		req.Header.Set("Referer", u.baseURL+"/")
+		req.Header.Set("User-Agent", upstreamUserAgent)
+		return u.imageResource(req, "image upload")
+	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("上传参考图: %w", err)
 	}
-	req.Header.Set("Content-Type", contentType)
-	req.Header.Set("x-ms-blob-type", "BlockBlob")
-	req.Header.Set("x-ms-version", "2020-04-08")
-	req.Header.Set("Origin", u.baseURL)
-	req.Header.Set("Referer", u.baseURL+"/")
-	req.Header.Set("User-Agent", upstreamUserAgent)
-	client, err := u.tlsClient(true)
-	if err != nil {
-		return nil, err
-	}
-	uploadResponse, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if uploadResponse.StatusCode < 200 || uploadResponse.StatusCode >= 300 {
-		return nil, responseError("image upload", uploadResponse)
-	}
-	uploadResponse.Body.Close()
 	response, err = u.request(ctx, http.MethodPost, "/backend-api/files/"+fileID+"/uploaded", map[string]any{}, nil)
 	if err != nil {
 		return nil, err
@@ -566,20 +574,47 @@ func (u *OpenAIBackendAPI) Download(ctx context.Context, conversationID string, 
 	if conversationID != "" {
 		path += "&conversation_id=" + conversationID
 	}
-	response, err := u.requestRetry(ctx, http.MethodGet, path, nil, nil)
+	for refreshed := false; ; refreshed = true {
+		downloadURL, err := retryImageTransfer(ctx, func() (string, error) {
+			return u.imageDownloadURL(ctx, path)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("获取图片下载地址: %w", err)
+		}
+		data, err := retryImageTransfer(ctx, func() ([]byte, error) {
+			return u.downloadImage(ctx, downloadURL)
+		})
+		if err == nil {
+			return data, nil
+		}
+		// Refresh an expired signed URL once, using the same file and conversation.
+		var httpErr *UpstreamHTTPError
+		if !refreshed && errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden) {
+			continue
+		}
+		return nil, fmt.Errorf("下载图片内容: %w", err)
+	}
+}
+
+func (u *OpenAIBackendAPI) imageDownloadURL(ctx context.Context, path string) (string, error) {
+	response, err := u.request(ctx, http.MethodGet, path, nil, nil)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	var metadata map[string]any
+	defer response.Body.Close()
+	var metadata struct {
+		URL string `json:"download_url"`
+	}
 	if err := json.NewDecoder(response.Body).Decode(&metadata); err != nil {
-		response.Body.Close()
-		return nil, err
+		return "", err
 	}
-	response.Body.Close()
-	downloadURL, _ := metadata["download_url"].(string)
-	if downloadURL == "" {
-		return nil, errors.New("upstream file download URL is missing")
+	if metadata.URL == "" {
+		return "", errors.New("upstream file download URL is missing")
 	}
+	return metadata.URL, nil
+}
+
+func (u *OpenAIBackendAPI) downloadImage(ctx context.Context, downloadURL string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return nil, err
@@ -588,19 +623,46 @@ func (u *OpenAIBackendAPI) Download(ctx context.Context, conversationID string, 
 		req.Header.Set("Authorization", "Bearer "+u.accessToken)
 	}
 	req.Header.Set("Referer", u.baseURL+"/library")
+	return u.imageResource(req, "image download")
+}
+
+func (u *OpenAIBackendAPI) imageResource(req *http.Request, stage string) ([]byte, error) {
 	client, err := u.tlsClient(true)
 	if err != nil {
 		return nil, err
 	}
-	response, err = client.Do(req)
-	if err != nil {
-		return nil, err
+	response, err := client.Do(req)
+	if err == nil {
+		var data []byte
+		data, err = readImageResponse(response, stage, req.Method)
+		if err == nil {
+			return data, nil
+		}
+	}
+	if isTransientUpstreamError(err) {
+		u.discardClient(client)
+	}
+	// Avoid writing signed resource URLs to logs on transport errors.
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return nil, &url.Error{Op: urlErr.Op, URL: req.URL.Scheme + "://" + req.URL.Host + req.URL.Path, Err: urlErr.Err}
+	}
+	return nil, err
+}
+
+func readImageResponse(response *http.Response, stage, method string) ([]byte, error) {
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, responseError(stage, response)
 	}
 	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, responseError("image download", response)
+	if method == http.MethodPut {
+		return nil, nil
 	}
-	return io.ReadAll(response.Body)
+	data, err := io.ReadAll(response.Body)
+	if err == nil && len(data) == 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return data, err
 }
 
 func (u *OpenAIBackendAPI) GenerateImage(ctx context.Context, prompt string, model string, images [][]byte) ([]byte, string, error) {
@@ -775,6 +837,9 @@ func (u *OpenAIBackendAPI) requestBody(ctx context.Context, method string, path 
 	}
 	response, err := client.Do(req)
 	if err != nil {
+		if isTransientUpstreamError(err) {
+			u.discardClient(client)
+		}
 		return nil, err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
