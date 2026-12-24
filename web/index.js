@@ -1796,10 +1796,11 @@ Alpine.data("accounts", () => {
     },
 
     get metrics() {
-      const { total, active, limited, abnormal, disabled, inflight, today_images = 0, daily_limit = 0 } = this.summary;
+      const { total, active, limited, abnormal, disabled, quota = 0, inflight, today_images = 0, daily_limit = 0 } = this.summary;
       return [
         { label: "账号总数", icon: "users-round", value: total, meta: `禁用 ${disabled}` },
         { label: "可用账号", icon: "circle-check", value: active, meta: `冷却/受限 ${limited} · 异常 ${abnormal}` },
+        { label: "可用总额度", icon: "gauge", value: quota, meta: daily_limit > 0 ? "按每日软上限估算剩余" : "可用账号剩余额度合计" },
         { label: "今日生图", icon: "coins", value: today_images, meta: daily_limit > 0 ? `单号软上限 ${daily_limit} 张/日` : "不限张数 · 动态冷却" },
         { label: "进行中", icon: "activity", value: inflight, meta: "正在生成的图片" },
       ];
@@ -1865,6 +1866,30 @@ Alpine.data("accounts", () => {
 
     hasCooldown(account) {
       return Boolean(account && (account.image_cooldown_until || account.upload_cooldown_until));
+    },
+
+    quotaText(account) {
+      if (!account) return "—";
+      const remaining = Number(account.remaining || 0);
+      const quota = Number(account.quota || 0);
+      if (remaining > 0) return fmtNumber(remaining);
+      if (quota > 0) return "0";
+      if (Number(account.daily_image_limit || 0) > 0) {
+        return fmtNumber(Math.max(0, Number(account.daily_image_limit) - Number(account.daily_image_count || 0)));
+      }
+      return "—";
+    },
+
+    quotaClass(account) {
+      if (!account) return "text-subtle";
+      const remaining = Number(account.remaining || 0);
+      const quota = Number(account.quota || 0);
+      if (remaining > 0) return "text-strong";
+      if (quota > 0) return "text-warning text-strong";
+      if (Number(account.daily_image_limit || 0) > 0) {
+        return Number(account.daily_image_count || 0) >= Number(account.daily_image_limit) ? "text-warning text-strong" : "text-strong";
+      }
+      return "text-subtle";
     },
 
     dailyText(account) {

@@ -584,10 +584,10 @@
         <template x-if="tab === 'accounts'">
           <div class="vstack vstack-lg">
             <template x-if="!summary">
-              <div class="grid grid-4"><template x-for="i in 4"><div class="skeleton metric-skeleton"></div></template></div>
+              <div class="grid grid-5"><template x-for="i in 5"><div class="skeleton metric-skeleton"></div></template></div>
             </template>
             <template x-if="summary">
-              <div class="grid grid-4">
+              <div class="grid grid-5">
                 <template x-for="metric in metrics" :key="metric.label">
                   <div class="metric-tile">
                     <div class="metric-label"><span x-text="metric.label"></span><ui-icon :name="metric.icon" class="icon-sm"></ui-icon></div>
@@ -629,7 +629,7 @@
                   <thead>
                     <tr>
                       <th class="col-check"><input type="checkbox" class="checkbox checkbox-sm" aria-label="全选当前页" :checked="allSelected" @change="selected = $event.target.checked ? items.map((item) => item.access_token) : []"></th>
-                      <th>邮箱</th><th class="text-center">类型</th><th class="text-center">线路</th><th class="text-center">状态</th><th class="text-center">今日生图 / 冷却</th>
+                      <th>邮箱</th><th class="text-center">类型</th><th class="text-center">线路</th><th class="text-center">状态</th><th class="text-center">剩余额度</th><th class="text-center">今日生图 / 冷却</th>
                       <th class="text-center"><span class="row row-xs row-center">调用<span class="tooltip tooltip-bottom field-help" data-tip="进行中 / 成功 / 失败；空闲时进行中持续大于 0 说明有任务未正常结束"><ui-icon name="info" class="icon-sm"></ui-icon></span></span></th>
                       <th class="text-center">创建时间</th>
                       <th class="col-actions">操作</th>
@@ -643,6 +643,7 @@
                         <td class="text-center"><span class="badge badge-sm badge-soft badge-info" x-text="item.type"></span></td>
                         <td class="text-center"><span class="row row-xs row-center"><span class="badge badge-sm badge-soft" x-show="item.is_codex">Codex</span><span class="badge badge-sm badge-soft">Web</span></span></td>
                         <td class="text-center"><span class="badge badge-sm badge-soft" :class="[statuses[item.effective_status || item.status] || 'badge-neutral', item.cooldown_reason ? 'tooltip' : '']" :data-tip="item.cooldown_reason || ''" x-text="item.effective_status || item.status"></span></td>
+                        <td class="text-center num nowrap"><span :class="quotaClass(item)" x-text="quotaText(item)"></span><span class="text-xs text-subtle" x-show="item.reset_after && resetText(item.reset_after) !== '—'" x-text="' · ' + resetText(item.reset_after)"></span></td>
                         <td class="text-center nowrap"><span class="num" x-text="dailyText(item)"></span> <span class="text-xs text-muted tooltip" x-show="cooldownText(item)" :data-tip="cooldownTip(item)" x-text="cooldownText(item)"></span></td>
                         <td class="text-center num nowrap"><span :class="item.image_inflight ? 'text-warning text-strong' : 'text-subtle'" x-text="item.image_inflight"></span> / <span x-text="$num(item.success)"></span> / <span x-text="$num(item.fail)"></span></td>
                         <td class="text-center num text-muted nowrap" x-text="$time(item.created_at)"></td>
