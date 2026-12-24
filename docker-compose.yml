@@ -40,6 +40,9 @@ services:
       DB_MAX_IDLE_CONNS: ${DB_MAX_IDLE_CONNS:-32}
       MAX_INFLIGHT_REQUESTS: ${MAX_INFLIGHT_REQUESTS:-200}
       MAX_INFLIGHT_PER_KEY: ${MAX_INFLIGHT_PER_KEY:-0}
+      # 内部反代注册机旁路服务（管理后台「自动注册」页面使用，无需额外暴露 8100 到公网）
+      REGISTER_SIDECAR_URL: ${REGISTER_SIDECAR_URL:-http://register-sidecar:8100}
+      REGISTER_AUTH_KEY: ${REGISTER_AUTH_KEY:-}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/healthz >/dev/null 2>&1 || exit 1"]
       interval: 15s
@@ -65,7 +68,8 @@ services:
     environment:
       BIND_ADDR: "0.0.0.0"
       PORT: "8100"
-      REGISTER_AUTH_KEY: ${REGISTER_AUTH_KEY:?请在 .env 中设置独立的 REGISTER_AUTH_KEY}
+      # 启用 --profile register 启动旁路时必须在 .env 配置 REGISTER_AUTH_KEY（未配置时旁路容器会拒绝启动）
+      REGISTER_AUTH_KEY: ${REGISTER_AUTH_KEY:-}
       TARGET_API_BASE_URL: http://app:80
-      TARGET_API_KEY: ${TARGET_API_KEY:-${CHATGPT2API_AUTH_KEY:?请在 .env 中设置 TARGET_API_KEY 或 CHATGPT2API_AUTH_KEY}}
+      TARGET_API_KEY: ${TARGET_API_KEY:-${CHATGPT2API_AUTH_KEY:-}}
       REGISTER_PROXY: ${REGISTER_PROXY:-}

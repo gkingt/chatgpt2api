@@ -64,6 +64,7 @@ func main() {
 	imageHandler.RegisterRoutes(admin)
 	handler.NewLogHandler(logService).RegisterRoutes(admin)
 	handler.NewOverviewHandler(service.NewOverviewService(repo)).RegisterRoutes(admin)
+	handler.NewRegisterProxyHandler(cfg.RegisterSidecarURL, cfg.RegisterAuthKey).RegisterRoutes(admin)
 	v1Limiter := handler.NewConcurrencyLimiter(cfg.Concurrency.MaxInflight, cfg.Concurrency.MaxInflightPerKey)
 	engine.GET("/healthz", func(c *gin.Context) {
 		pingCtx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)

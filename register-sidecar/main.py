@@ -9,11 +9,14 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from api.register import create_router
 from services.account_service import account_service
+from services.config import config
 
 
 def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        if not config.auth_key:
+            raise RuntimeError("请先在环境变量 REGISTER_AUTH_KEY 中设置独立的注册机管理密钥")
         account_service.start_background_sync(interval_secs=30.0)
         try:
             yield

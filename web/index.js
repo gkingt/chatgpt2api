@@ -3147,6 +3147,496 @@ const docs = [
   },
 ];
 
+const REGISTER_PROVIDER_TYPES = [
+  { value: "outlook_token", label: "outlook_token (Outlook/Hotmail 邮箱池)" },
+  { value: "cloudflare_temp_email", label: "cloudflare_temp_email (CF 临时邮箱)" },
+  { value: "cloudmail_gen", label: "cloudmail_gen" },
+  { value: "mailnest", label: "mailnest (ChatGPT 邮箱 API)" },
+  { value: "tempy_email", label: "tempy_email" },
+  { value: "tempmail_lol", label: "tempmail_lol" },
+  { value: "moemail", label: "moemail" },
+  { value: "inbucket", label: "inbucket" },
+  { value: "duckmail", label: "duckmail" },
+  { value: "gptmail", label: "gptmail" },
+  { value: "yyds_mail", label: "yyds_mail" },
+  { value: "ddg_mail", label: "ddg_mail (DDG + CF 中转)" },
+  { value: "mail_tm", label: "mail_tm (Mail.tm)" },
+  { value: "mail_gw", label: "mail_gw (Mail.gw)" },
+  { value: "dropmail", label: "dropmail (DropMail)" },
+  { value: "guerrilla_mail", label: "guerrilla_mail" },
+  { value: "maildrop", label: "maildrop" },
+  { value: "catchmail", label: "catchmail" },
+  { value: "dustmail", label: "dustmail" },
+  { value: "cleantempmail", label: "cleantempmail" },
+  { value: "testmail_app", label: "testmail_app" },
+  { value: "mailisk", label: "mailisk" },
+  { value: "mailsac", label: "mailsac" },
+  { value: "qack", label: "qack" },
+  { value: "smails", label: "smails" },
+  { value: "agentmail", label: "agentmail" },
+  { value: "mailslurp", label: "mailslurp" },
+  { value: "mailosaur", label: "mailosaur" },
+];
+
+const REGISTER_PROVIDER_DEFAULTS = {
+  cloudmail_gen: { api_base: "", admin_email: "", admin_password: "", domain: [], subdomain: [], email_prefix: "" },
+  cloudflare_temp_email: { api_base: "", admin_password: "", domain: [] },
+  tempmail_lol: { api_key: "", domain: [] },
+  moemail: { api_base: "", api_key: "", domain: [] },
+  inbucket: { api_base: "", domain: [], random_subdomain: true },
+  duckmail: { api_key: "", default_domain: "duckmail.sbs" },
+  gptmail: { api_key: "", default_domain: "" },
+  yyds_mail: { api_base: "https://maliapi.215.im/v1", api_key: "", domain: [], subdomain: "", wildcard: false },
+  ddg_mail: { ddg_token: "", cf_inbox_jwt: "", cf_domain: [], admin_password: "" },
+  outlook_token: { mailboxes: "", mode: "graph", imap_host: "outlook.office365.com", message_limit: 10 },
+  mailnest: { api_base: "https://mailnest.top", api_key: "", project_code: "ChatGPT0001", sale_mode: "temporary" },
+  mail_tm: { api_base: "https://api.mail.tm", domain: [] },
+  mail_gw: { api_base: "https://api.mail.gw", domain: [] },
+  dropmail: { api_base: "https://dropmail.me/api/graphql", api_key: "", domain: [], permanent_domain_only: false },
+  guerrilla_mail: { api_base: "https://api.guerrillamail.com/ajax.php" },
+  maildrop: { api_base: "https://api.maildrop.cc/graphql" },
+  catchmail: { api_base: "https://api.catchmail.io", api_key: "", domain: ["catchmail.io"] },
+  dustmail: { api_base: "https://dustmail.net/api/v1", api_key: "" },
+  cleantempmail: { api_base: "https://cleantempmail.com/api", api_key: "", domain: [] },
+  testmail_app: { api_base: "https://api.testmail.app/api/json", api_key: "", namespace: "" },
+  mailisk: { api_base: "https://api.mailisk.com/api", api_key: "", namespace: "" },
+  mailsac: { api_base: "https://mailsac.com", api_key: "", domain: ["mailsac.com"] },
+  tempy_email: { api_base: "https://tempy.email/api/v1" },
+  qack: { api_base: "https://api.qack.dev", realistic: false },
+  smails: { api_base: "https://smails.dev", domain: [] },
+  agentmail: { api_base: "https://api.agentmail.to", api_key: "", domain: [] },
+  mailslurp: { api_base: "https://api.mailslurp.com", api_key: "", domain: [] },
+  mailosaur: { api_base: "https://mailosaur.com/api", api_key: "", server_id: "", domain: "" },
+};
+
+const REGISTER_PROVIDER_FIELDS = {
+  cloudmail_gen: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true, placeholder: "https://mail.example.com" },
+    { key: "admin_email", label: "管理员邮箱", kind: "text" },
+    { key: "admin_password", label: "管理员密码", kind: "password", placeholder: "已保存时留空不变" },
+    { key: "email_prefix", label: "邮箱前缀", kind: "text" },
+    { key: "domain", label: "域名列表", kind: "lines", full: true },
+    { key: "subdomain", label: "子域名列表", kind: "lines", full: true },
+  ],
+  cloudflare_temp_email: [
+    { key: "api_base", label: "Worker API 地址", kind: "text", full: true, placeholder: "https://temp-mail-api.example.com" },
+    { key: "admin_password", label: "管理员密码 / Auth", kind: "password", full: true, placeholder: "已保存时留空不变" },
+    { key: "domain", label: "可用域名列表", kind: "lines", full: true, placeholder: "每行一个域名，如 example.com" },
+  ],
+  tempmail_lol: [
+    { key: "api_key", label: "API Key", kind: "password", full: true, placeholder: "可选，已保存时留空不变" },
+    { key: "domain", label: "指定域名", kind: "lines", full: true },
+  ],
+  moemail: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "api_key", label: "API Key", kind: "password", full: true, placeholder: "已保存时留空不变" },
+    { key: "domain", label: "域名列表", kind: "lines", full: true },
+  ],
+  inbucket: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "domain", label: "域名列表", kind: "lines", full: true },
+    { key: "random_subdomain", label: "随机子域名", kind: "bool", checkboxLabel: "启用随机子域名" },
+  ],
+  duckmail: [
+    { key: "api_key", label: "API Key", kind: "password", placeholder: "可选" },
+    { key: "default_domain", label: "默认域名", kind: "text", placeholder: "duckmail.sbs" },
+  ],
+  gptmail: [
+    { key: "api_key", label: "API Key", kind: "password" },
+    { key: "default_domain", label: "默认域名", kind: "text" },
+  ],
+  yyds_mail: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "api_key", label: "API Key", kind: "password" },
+    { key: "subdomain", label: "子域名", kind: "text" },
+    { key: "domain", label: "域名列表", kind: "lines", full: true },
+    { key: "wildcard", label: "泛域名", kind: "bool", checkboxLabel: "启用 Wildcard" },
+  ],
+  ddg_mail: [
+    { key: "ddg_token", label: "DDG Token", kind: "password", placeholder: "已保存时留空不变" },
+    { key: "cf_inbox_jwt", label: "CF Inbox JWT", kind: "password", placeholder: "已保存时留空不变" },
+    { key: "admin_password", label: "管理密码", kind: "password", placeholder: "已保存时留空不变" },
+    { key: "cf_domain", label: "CF 域名列表", kind: "lines", full: true },
+  ],
+  outlook_token: [
+    { key: "mode", label: "读取方式", kind: "select", defaultValue: "graph", options: [["graph", "Graph API"], ["imap", "IMAP (XOAUTH2)"], ["auto", "自动 (Graph → IMAP)"]] },
+    { key: "message_limit", label: "拉取邮件数", kind: "number", placeholder: "10" },
+    { key: "imap_host", label: "IMAP Host", kind: "text", full: true, placeholder: "outlook.office365.com" },
+  ],
+  mailnest: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "api_key", label: "API Key", kind: "password", placeholder: "已保存时留空不变" },
+    { key: "project_code", label: "项目代码", kind: "text", placeholder: "ChatGPT0001" },
+    { key: "sale_mode", label: "模式", kind: "select", defaultValue: "temporary", options: [["temporary", "temporary"], ["permanent", "permanent"]] },
+  ],
+  mail_tm: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "domain", label: "域名列表", kind: "lines", full: true },
+  ],
+  mail_gw: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "domain", label: "域名列表", kind: "lines", full: true },
+  ],
+  dropmail: [
+    { key: "api_base", label: "GraphQL 地址", kind: "text", full: true },
+    { key: "api_key", label: "API Key", kind: "password", full: true },
+    { key: "domain", label: "域名列表", kind: "lines", full: true },
+    { key: "permanent_domain_only", label: "永久域名", kind: "bool", checkboxLabel: "仅使用永久域名" },
+  ],
+  guerrilla_mail: [{ key: "api_base", label: "API 地址", kind: "text", full: true }],
+  maildrop: [{ key: "api_base", label: "GraphQL 地址", kind: "text", full: true }],
+  catchmail: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "api_key", label: "API Key", kind: "password", full: true },
+    { key: "domain", label: "域名列表", kind: "lines", full: true },
+  ],
+  dustmail: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "api_key", label: "API Key", kind: "password", full: true },
+  ],
+  cleantempmail: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "api_key", label: "API Key", kind: "password", full: true },
+    { key: "domain", label: "域名列表", kind: "lines", full: true },
+  ],
+  testmail_app: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "api_key", label: "API Key", kind: "password" },
+    { key: "namespace", label: "Namespace", kind: "text" },
+  ],
+  mailisk: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "api_key", label: "API Key", kind: "password" },
+    { key: "namespace", label: "Namespace", kind: "text" },
+  ],
+  mailsac: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "api_key", label: "API Key", kind: "password", full: true },
+    { key: "domain", label: "域名列表", kind: "lines", full: true },
+  ],
+  tempy_email: [{ key: "api_base", label: "API 地址", kind: "text", full: true }],
+  qack: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "realistic", label: "真实用户名", kind: "bool", checkboxLabel: "生成真实风格邮箱" },
+  ],
+  smails: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "domain", label: "域名列表", kind: "lines", full: true },
+  ],
+  agentmail: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "api_key", label: "API Key", kind: "password", full: true },
+    { key: "domain", label: "域名列表", kind: "lines", full: true },
+  ],
+  mailslurp: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "api_key", label: "API Key", kind: "password", full: true },
+    { key: "domain", label: "域名列表", kind: "lines", full: true },
+  ],
+  mailosaur: [
+    { key: "api_base", label: "API 地址", kind: "text", full: true },
+    { key: "api_key", label: "API Key", kind: "password" },
+    { key: "server_id", label: "Server ID", kind: "text" },
+    { key: "domain", label: "域名", kind: "text", full: true },
+  ],
+};
+
+Alpine.data("register", () => {
+  let sseController = null;
+  let reconnectTimer = 0;
+  let syncTimer = 0;
+  let latestSnapshot = null;
+  let destroyed = false;
+
+  return {
+    modes: [["total", "按总量"], ["quota", "按目标额度"], ["available", "按可用账号"]],
+    providerTypes: REGISTER_PROVIDER_TYPES,
+    config: null,
+    sync: null,
+    logs: [],
+    loading: false,
+    busy: "",
+    dirty: false,
+    remoteChanged: false,
+    offline: false,
+    offlineMessage: "",
+    streamConnected: false,
+    autoScroll: true,
+
+    get stats() {
+      return this.config?.stats || {};
+    },
+    get running() {
+      return Boolean(this.config?.enabled || (this.stats.running || 0) > 0);
+    },
+    get stopping() {
+      return Boolean(this.stats.stopping);
+    },
+    get statusBadge() {
+      if (this.offline) return { text: "旁路未连接", cls: "badge-warning" };
+      if (this.stopping) return { text: "停止中", cls: "badge-warning" };
+      if (this.running) return { text: "运行中", cls: "badge-success" };
+      return { text: "已停止", cls: "badge-neutral" };
+    },
+
+    init() {
+      destroyed = false;
+      this.refresh();
+      syncTimer = setInterval(() => {
+        if (!this.offline) this.loadSyncStatus();
+      }, 10000);
+    },
+
+    destroy() {
+      destroyed = true;
+      clearTimeout(reconnectTimer);
+      clearInterval(syncTimer);
+      sseController?.abort();
+      sseController = null;
+    },
+
+    async refresh() {
+      this.loading = true;
+      try {
+        const [regRes, syncRes] = await Promise.all([
+          api("/api/register"),
+          api("/api/sync/status").catch(() => null),
+        ]);
+        this.offline = false;
+        this.offlineMessage = "";
+        this.applyRemote(regRes.register, { forceForm: !this.dirty });
+        if (syncRes?.sync) this.sync = syncRes.sync;
+        if (!this.streamConnected) this.connectStream();
+      } catch (error) {
+        this.offline = true;
+        this.offlineMessage = error.message || "无法连接注册机旁路服务";
+        this.streamConnected = false;
+      } finally {
+        this.loading = false;
+      }
+    },
+
+    async loadSyncStatus() {
+      try {
+        const res = await api("/api/sync/status");
+        if (res?.sync) this.sync = res.sync;
+      } catch {}
+    },
+
+    applyRemote(remote, { forceForm = false } = {}) {
+      if (!remote || typeof remote !== "object") return;
+      const cloned = structuredClone(remote);
+      if (!cloned.mail) cloned.mail = { request_timeout: 30, wait_timeout: 120, wait_interval: 3, providers: [] };
+      if (!Array.isArray(cloned.mail.providers)) cloned.mail.providers = [];
+      latestSnapshot = structuredClone(cloned);
+      this.logs = Array.isArray(cloned.logs) ? cloned.logs : [];
+      if (!this.config || forceForm || !this.dirty) {
+        this.config = cloned;
+        this.dirty = false;
+        this.remoteChanged = false;
+      } else {
+        // 编辑期间绝不覆盖表单或 config_revision，保留乐观锁冲突检测
+        this.config.enabled = cloned.enabled;
+        this.config.stats = cloned.stats || {};
+        this.remoteChanged = cloned.config_revision !== this.config.config_revision;
+      }
+      this.scrollLogs();
+    },
+
+    connectStream() {
+      if (destroyed || this.offline) return;
+      clearTimeout(reconnectTimer);
+      sseController?.abort();
+      const controller = new AbortController();
+      sseController = controller;
+      const signal = controller.signal;
+      send("/api/register/events", { signal }).then(async (response) => {
+        if (destroyed || sseController !== controller) return;
+        this.streamConnected = true;
+        const reader = response.body.pipeThrough(new TextDecoderStream()).pipeThrough(new EventSourceParserStream()).getReader();
+        while (!destroyed && sseController === controller) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value?.data) continue;
+          try {
+            const payload = JSON.parse(value.data);
+            this.applyRemote(payload, { forceForm: false });
+          } catch {}
+        }
+      }).catch(() => {}).finally(() => {
+        if (sseController !== controller) return;
+        this.streamConnected = false;
+        if (!destroyed && !this.offline) {
+          reconnectTimer = setTimeout(() => this.connectStream(), 3000);
+        }
+      });
+    },
+
+    scrollLogs() {
+      if (!this.autoScroll) return;
+      this.$nextTick(() => {
+        const box = this.$refs.logBox;
+        if (box) box.scrollTop = box.scrollHeight;
+      });
+    },
+
+    clearLocalLogs() {
+      this.logs = [];
+    },
+
+    formatLogTime(value) {
+      if (!value) return "";
+      const parsed = dayjs(value);
+      return parsed.isValid() ? parsed.format("HH:mm:ss") : String(value).slice(11, 19);
+    },
+
+    markDirty() {
+      this.dirty = true;
+    },
+
+    discard() {
+      if (!latestSnapshot) return;
+      this.config = structuredClone(latestSnapshot);
+      this.dirty = false;
+      this.remoteChanged = false;
+    },
+
+    fieldsOf(type) {
+      return REGISTER_PROVIDER_FIELDS[type] || [{ key: "api_base", label: "API 地址", kind: "text", full: true }];
+    },
+
+    linesText(value) {
+      return Array.isArray(value) ? value.map(String).join("\n") : String(value || "");
+    },
+
+    setProviderField(index, key, value) {
+      this.config.mail.providers[index][key] = value;
+      this.dirty = true;
+    },
+
+    setProviderLines(index, key, text) {
+      this.config.mail.providers[index][key] = String(text || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      this.dirty = true;
+    },
+
+    addProvider() {
+      const next = { id: `provider-${uid().slice(0, 8)}`, type: "outlook_token", enable: true, ...structuredClone(REGISTER_PROVIDER_DEFAULTS.outlook_token) };
+      this.config.mail.providers.push(next);
+      this.dirty = true;
+    },
+
+    removeProvider(index) {
+      if (this.config.mail.providers.length <= 1) return;
+      this.config.mail.providers.splice(index, 1);
+      this.dirty = true;
+    },
+
+    changeProviderType(index, type) {
+      const current = this.config.mail.providers[index] || {};
+      if (!type || current.type === type) return;
+      const defaults = structuredClone(REGISTER_PROVIDER_DEFAULTS[type] || { api_base: "" });
+      this.config.mail.providers.splice(index, 1, {
+        ...(current.id ? { id: current.id } : { id: `provider-${uid().slice(0, 8)}` }),
+        type,
+        enable: current.enable !== undefined ? Boolean(current.enable) : true,
+        ...defaults,
+      });
+      this.dirty = true;
+    },
+
+    async save() {
+      if (!this.config || this.running) return;
+      this.busy = "save";
+      try {
+        const body = {
+          config_revision: this.config.config_revision,
+          mode: this.config.mode,
+          total: Number(this.config.total) || 1,
+          target_quota: Number(this.config.target_quota) || 1,
+          target_available: Number(this.config.target_available) || 1,
+          threads: Number(this.config.threads) || 1,
+          check_interval: Number(this.config.check_interval) || 5,
+          proxy: String(this.config.proxy || "").trim(),
+          mail: {
+            request_timeout: Number(this.config.mail.request_timeout) || 30,
+            wait_timeout: Number(this.config.mail.wait_timeout) || 120,
+            wait_interval: Number(this.config.mail.wait_interval) || 3,
+            providers: this.config.mail.providers,
+          },
+        };
+        const res = await api("/api/register", { method: "POST", body });
+        this.applyRemote(res.register, { forceForm: true });
+        toast("注册配置已保存", "success");
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        this.busy = "";
+      }
+    },
+
+    async toggle() {
+      if (this.dirty && !this.running) {
+        await this.save();
+        if (this.dirty) return;
+      }
+      this.busy = "toggle";
+      try {
+        const path = this.running ? "/api/register/stop" : "/api/register/start";
+        const res = await api(path, { method: "POST" });
+        this.applyRemote(res.register, { forceForm: !this.dirty });
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        this.busy = "";
+      }
+    },
+
+    async reset() {
+      const ok = await confirmDialog({ title: "重置注册进度", text: "将清空当前统计计数与历史日志，保留已配置的邮箱提供商。", ok: "重置", danger: true });
+      if (!ok) return;
+      this.busy = "reset";
+      try {
+        const res = await api("/api/register/reset", { method: "POST" });
+        this.applyRemote(res.register, { forceForm: !this.dirty });
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        this.busy = "";
+      }
+    },
+
+    async resetOutlookPool(scope) {
+      const labels = { failed: "失败", used: "已用", all: "全部" };
+      const ok = await confirmDialog({ title: `重置 Outlook 邮箱池（${labels[scope] || scope}）`, text: "重置后对应邮箱将恢复为未使用状态，可重新参与注册。", ok: "确认重置", danger: scope === "all" });
+      if (!ok) return;
+      this.busy = "pool";
+      try {
+        const res = await api("/api/register/outlook-pool/reset", { method: "POST", body: { scope } });
+        this.applyRemote(res.register, { forceForm: !this.dirty });
+        toast("邮箱池状态已重置", "success");
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        this.busy = "";
+      }
+    },
+
+    async retrySync() {
+      this.busy = "sync";
+      try {
+        const res = await api("/api/sync/retry", { method: "POST" });
+        if (res?.sync) this.sync = res.sync;
+        if (res?.result?.error) toast(`部分记录补推失败：${res.result.error}`, "warning");
+        else toast(`已补推 ${res?.result?.flushed || 0} 个账号到 Go 主网关`, "success");
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        this.busy = "";
+      }
+    },
+  };
+});
+
 Alpine.data("docs", () => ({
   docs,
   base: location.origin,
@@ -3174,6 +3664,7 @@ const routes = {
   "/overview": { page: "overview", role: ADMIN },
   "/chat": { page: "chat" },
   "/accounts": { page: "accounts", role: ADMIN },
+  "/register": { page: "register", role: ADMIN },
   "/keys": { page: "keys", role: ADMIN },
   "/gallery": { page: "gallery", role: ADMIN },
   "/logs": { page: "logs", role: ADMIN },
@@ -3187,6 +3678,7 @@ const adminNav = [
   { group: "管理" },
   { path: "/overview", label: "概览", icon: "layout-dashboard" },
   { path: "/accounts", label: "号池", icon: "users-round" },
+  { path: "/register", label: "注册", icon: "user-plus" },
   { path: "/keys", label: "密钥", icon: "key-round" },
   { path: "/gallery", label: "图库", icon: "images" },
   { path: "/logs", label: "日志", icon: "scroll-text" },

@@ -28,9 +28,11 @@ type Config struct {
 	Cache          CacheSettings       `yaml:"chat_completion_cache" json:"chat_completion_cache"`
 	Concurrency    ConcurrencySettings `yaml:"concurrency" json:"concurrency"`
 	MaxUploadMB    int64               `yaml:"max_upload_mb" json:"max_upload_mb"`
-	Port           string          `yaml:"-" json:"-"`
-	Bind           string          `yaml:"-" json:"-"`
-	Version        string          `yaml:"-" json:"-"`
+	Port               string              `yaml:"-" json:"-"`
+	Bind               string              `yaml:"-" json:"-"`
+	Version            string              `yaml:"-" json:"-"`
+	RegisterSidecarURL string              `yaml:"-" json:"-"`
+	RegisterAuthKey    string              `yaml:"-" json:"-"`
 	path           string
 	raw            map[string]any
 	mu             sync.RWMutex
@@ -147,6 +149,8 @@ func Load(path string) (*Config, error) {
 			cfg.Concurrency.MaxInflightPerKey = n
 		}
 	}
+	cfg.RegisterSidecarURL = strings.TrimRight(strings.TrimSpace(os.Getenv("REGISTER_SIDECAR_URL")), "/")
+	cfg.RegisterAuthKey = strings.TrimSpace(os.Getenv("REGISTER_AUTH_KEY"))
 	if data, err := os.ReadFile("VERSION"); err == nil && strings.TrimSpace(string(data)) != "" {
 		cfg.Version = strings.TrimSpace(string(data))
 	}

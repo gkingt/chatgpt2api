@@ -11,6 +11,7 @@ if str(SIDECAR_ROOT) not in sys.path:
     sys.path.insert(0, str(SIDECAR_ROOT))
 
 from services.account_service import GoGatewayAccountBridge, _to_go_account_payload  # noqa: E402
+from services.register_service import RegisterService  # noqa: E402
 
 
 class TestSidecarBridge(unittest.TestCase):
@@ -158,6 +159,33 @@ class TestSidecarBridge(unittest.TestCase):
         self.assertTrue(GoGatewayAccountBridge._is_image_account_available({"effective_status": "正常"}))
         self.assertFalse(GoGatewayAccountBridge._is_image_account_available({"effective_status": "冷却中", "status": "正常"}))
         self.assertTrue(GoGatewayAccountBridge._is_image_account_available({"status": "正常"}))
+
+    def test_register_service_redacts_and_preserves_provider_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = RegisterService(Path(tmpdir) / "register.json")
+            svc.update({
+                "mail": {
+                    "providers": [
+                        {
+                            "id": "p-cf",
+                            "type": "cloudflare_temp_email",
+                            "enable": True,
+                            "api_base": "https://cf.example.com",
+                            "admin_password": "super-secret-password",
+                            "domain": ["example.com"],
+                        }
+                    ]
+                }
+            })
+            snap = svc.get()
+            p = snap["mail"]["providers"][0]
+            self.assertEqual(p["admin_password"], "")
+            self.assertTrue(p.get("has_admin_password"))
+
+            # 前端回传脱敏快照（admin_password 为空且带 has_admin_password）不得覆盖原密钥
+            svc.update({"mail": {"providers": [p]}})
+            self.assertEqual(svc._config["mail"]["providers"][0]["admin_password"], "super-secret-password")
+            self.assertNotIn("has_admin_password", svc._config["mail"]["providers"][0])
 
 
 if __name__ == "__main__":

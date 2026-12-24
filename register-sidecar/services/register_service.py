@@ -221,6 +221,7 @@ class RegisterService:
                 snapshot = json.loads(payload)
                 secret_values = _collect_secret_values(source)
                 self._redact_outlook_pools(snapshot)
+                self._redact_provider_secrets(snapshot)
                 if isinstance(snapshot.get("logs"), list):
                     snapshot["logs"] = [_redact_value(item, secret_values) for item in snapshot["logs"]]
                 snapshot["stats"] = _redact_value(snapshot.get("stats", {}), secret_values)
@@ -265,8 +266,25 @@ class RegisterService:
             provider["mailboxes_preview"] = [self._mask_email(c["email"]) for c in credentials]
             provider["mailboxes_stats"] = mail_provider.outlook_token_pool_stats(credentials)
 
+    @staticmethod
+    def _redact_provider_secrets(snapshot: dict) -> None:
+        """隐藏所有邮箱提供商的敏感密钥（密码/API Key/JWT 等），避免通过 GET/SSE 广播到浏览器。"""
+        mail = snapshot.get("mail")
+        if not isinstance(mail, dict):
+            return
+        providers = mail.get("providers")
+        if not isinstance(providers, list):
+            return
+        for provider in providers:
+            if not isinstance(provider, dict):
+                continue
+            for key in list(provider.keys()):
+                if _is_secret_key(key) and not _is_blank_secret(provider.get(key)):
+                    provider[key] = ""
+                    provider[f"has_{key}"] = True
+
     def _merge_provider_secrets(self, updates: dict) -> None:
-        """前端回传脱敏快照时保留旧 provider 密钥，避免掩码覆盖真实值。"""
+        """前端回传脱敏快照时保留旧 provider 密钥，避免掩码/空值覆盖真实值。"""
         mail = updates.get("mail")
         if not isinstance(mail, dict) or not isinstance(mail.get("providers"), list):
             return
@@ -275,6 +293,8 @@ class RegisterService:
         for index, provider in enumerate(mail["providers"]):
             if not isinstance(provider, dict):
                 continue
+            for flag_key in [k for k in list(provider.keys()) if str(k).startswith("has_")]:
+                provider.pop(flag_key, None)
             provider_ref = str(provider.get("id") or provider.get("provider_ref") or "").strip()
             old_provider = next(
                 (

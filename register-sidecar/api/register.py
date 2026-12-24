@@ -100,8 +100,8 @@ def create_router() -> APIRouter:
         return {"register": await _service_call(register_service.reset_outlook_pool, body.scope or "all")}
 
     @router.get("/api/register/events")
-    async def register_events(token: str = ""):
-        _require_admin(f"Bearer {token}")
+    async def register_events(token: str = "", authorization: str | None = Header(default=None)):
+        _require_admin(authorization if authorization else f"Bearer {token}")
 
         async def stream():
             last = ""
