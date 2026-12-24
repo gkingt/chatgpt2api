@@ -3378,6 +3378,7 @@ Alpine.data("register", () => {
     providerTypes: REGISTER_PROVIDER_TYPES,
     config: null,
     sync: null,
+    poolSummary: null,
     logs: [],
     loading: false,
     busy: "",
@@ -3423,14 +3424,16 @@ Alpine.data("register", () => {
     async refresh() {
       this.loading = true;
       try {
-        const [regRes, syncRes] = await Promise.all([
+        const [regRes, syncRes, summaryRes] = await Promise.all([
           api("/api/register"),
           api("/api/sync/status").catch(() => null),
+          api("/api/accounts/summary").catch(() => null),
         ]);
         this.offline = false;
         this.offlineMessage = "";
         this.applyRemote(regRes.register, { forceForm: !this.dirty });
         if (syncRes?.sync) this.sync = syncRes.sync;
+        if (summaryRes) this.poolSummary = summaryRes;
         if (!this.streamConnected) this.connectStream();
       } catch (error) {
         this.offline = true;
@@ -3442,10 +3445,12 @@ Alpine.data("register", () => {
     },
 
     async loadSyncStatus() {
-      try {
-        const res = await api("/api/sync/status");
-        if (res?.sync) this.sync = res.sync;
-      } catch {}
+      const [syncRes, summaryRes] = await Promise.all([
+        api("/api/sync/status").catch(() => null),
+        api("/api/accounts/summary").catch(() => null),
+      ]);
+      if (syncRes?.sync) this.sync = syncRes.sync;
+      if (summaryRes) this.poolSummary = summaryRes;
     },
 
     applyRemote(remote, { forceForm = false } = {}) {

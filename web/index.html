@@ -1779,8 +1779,8 @@
               </div>
               <div class="metric-tile">
                 <div class="metric-label"><span>号池现状</span><ui-icon name="users-round" class="icon-sm"></ui-icon></div>
-                <div class="metric-value num" x-text="$num(stats.current_available || 0)"></div>
-                <div class="metric-meta num">可用账号 · 剩余额度 <span x-text="$num(stats.current_quota || 0)"></span></div>
+                <div class="metric-value num" x-text="$num(poolSummary ? poolSummary.active : (stats.current_available || 0))"></div>
+                <div class="metric-meta num">可用账号 · 可用总额度 <span x-text="$num(poolSummary ? poolSummary.quota : (stats.current_quota || 0))"></span></div>
               </div>
               <div class="metric-tile">
                 <div class="metric-label">

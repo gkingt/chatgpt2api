@@ -520,11 +520,10 @@ class RegisterService:
         return str(_redact_text(text, _collect_secret_values(source)))
 
     def _pool_metrics(self) -> dict:
-        items = account_service.list_accounts()
-        normal = [item for item in items if account_service._is_image_account_available(item)]
+        summary = account_service.get_account_summary()
         return {
-            "current_quota": sum(int(item.get("quota") or 0) for item in normal if not item.get("image_quota_unknown")),
-            "current_available": len(normal),
+            "current_quota": int(summary.get("quota") or 0),
+            "current_available": int(summary.get("active") or 0),
         }
 
     def _target_reached(self, cfg: dict, success: int = 0, *, metrics: dict | None = None, log_result: bool = True) -> bool:

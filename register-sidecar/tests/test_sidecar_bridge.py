@@ -155,6 +155,24 @@ class TestSidecarBridge(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bridge.list_accounts()
 
+    def test_get_account_summary_matches_go_gateway_and_raises_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bridge = GoGatewayAccountBridge(pending_file=Path(tmpdir) / "pending.jsonl")
+            ok_resp = MagicMock()
+            ok_resp.status_code = 200
+            ok_resp.json.return_value = {"total": 50, "active": 42, "quota": 264, "limited": 5, "abnormal": 3}
+            bridge._session.get = MagicMock(return_value=ok_resp)
+
+            summary = bridge.get_account_summary()
+            self.assertEqual(summary["active"], 42)
+            self.assertEqual(summary["quota"], 264)
+
+            err_resp = MagicMock()
+            err_resp.status_code = 500
+            bridge._session.get = MagicMock(return_value=err_resp)
+            with self.assertRaises(RuntimeError):
+                bridge.get_account_summary()
+
     def test_available_account_filter(self) -> None:
         self.assertTrue(GoGatewayAccountBridge._is_image_account_available({"effective_status": "正常"}))
         self.assertFalse(GoGatewayAccountBridge._is_image_account_available({"effective_status": "冷却中", "status": "正常"}))

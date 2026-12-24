@@ -363,6 +363,29 @@ class GoGatewayAccountBridge:
                 errors.append({"token": "registered-account", "error": str(exc)})
         return {"refreshed": refreshed, "errors": errors, "items": []}
 
+    def get_account_summary(self) -> dict[str, int]:
+        """直接调用 Go 主网关 GET /api/accounts/summary，与号池页面保持 100% 同一口径。"""
+        resp = self._session.get(
+            self._endpoint("/api/accounts/summary"),
+            headers=self._headers(),
+            timeout=min(15.0, config.sync_timeout_secs),
+        )
+        if resp.status_code < 200 or resp.status_code >= 300:
+            raise RuntimeError(f"Go gateway /api/accounts/summary returned HTTP {resp.status_code}")
+        data = resp.json()
+        if not isinstance(data, dict) or "active" not in data or "quota" not in data:
+            raise RuntimeError("Go gateway /api/accounts/summary returned invalid payload")
+        return {
+            "total": int(data.get("total") or 0),
+            "active": int(data.get("active") or 0),
+            "limited": int(data.get("limited") or 0),
+            "abnormal": int(data.get("abnormal") or 0),
+            "disabled": int(data.get("disabled") or 0),
+            "quota": int(data.get("quota") or 0),
+            "today_images": int(data.get("today_images") or 0),
+            "daily_limit": int(data.get("daily_limit") or 0),
+        }
+
     def list_accounts(self) -> list[dict[str, Any]]:
         """分页拉取 Go 网关完整账号列表并校验 total 完整性；网关不可达/鉴权失败时显式抛错，绝不静默返回空池。"""
         page = 1
