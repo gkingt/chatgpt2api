@@ -252,6 +252,15 @@ func (r *Repository) DeleteAccounts(ctx context.Context, emails []string) (int64
 	return result.RowsAffected, result.Error
 }
 
+// DeleteAccountIfTokenMatches 仅当数据库中该账号仍持有失效的 failedToken 时原子删除，
+// 防止并发刷新或重新导入的新凭据被旧 401 响应误删。
+func (r *Repository) DeleteAccountIfTokenMatches(ctx context.Context, id int64, failedToken string) (bool, error) {
+	result := r.db.WithContext(ctx).
+		Where("id = ? AND access_token = ?", id, failedToken).
+		Delete(&Account{})
+	return result.RowsAffected > 0, result.Error
+}
+
 func (r *Repository) UpdateAccount(ctx context.Context, email string, values map[string]any) (Account, error) {
 	result := r.db.WithContext(ctx).Model(&Account{}).Where("email = ?", email).Updates(values)
 	if result.Error != nil {

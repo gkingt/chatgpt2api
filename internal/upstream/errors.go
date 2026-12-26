@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,62 @@ import (
 
 // ErrTokenInvalidated 表示上游返回 401，访问令牌已失效。
 var ErrTokenInvalidated = errors.New("token invalidated")
+
+// ErrImagePollTimeout 表示图片轮询达到超时上限。
+var ErrImagePollTimeout = errors.New("ChatGPT 生图超时")
+
+// tokenInvalidatedError 解析上游 401 响应体中的简短错误码（如 token_revoked），
+// 并用 %w 包装 ErrTokenInvalidated，保证 errors.Is(err, ErrTokenInvalidated) 始终成立。
+func tokenInvalidatedError(response *http.Response) error {
+	if response == nil || response.Body == nil {
+		return ErrTokenInvalidated
+	}
+	body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+	response.Body.Close()
+	if code := extractUnauthorizedCode(body); code != "" {
+		return fmt.Errorf("%w (%s)", ErrTokenInvalidated, code)
+	}
+	return ErrTokenInvalidated
+}
+
+func extractUnauthorizedCode(body []byte) string {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return ""
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return ""
+	}
+	candidates := []any{payload["code"]}
+	if errObj, ok := payload["error"].(map[string]any); ok {
+		candidates = append([]any{errObj["code"]}, candidates...)
+	}
+	if detailObj, ok := payload["detail"].(map[string]any); ok {
+		candidates = append([]any{detailObj["code"]}, candidates...)
+	}
+	for _, raw := range candidates {
+		code, ok := raw.(string)
+		if !ok {
+			continue
+		}
+		code = strings.TrimSpace(code)
+		if code == "" || len(code) > 64 {
+			continue
+		}
+		valid := true
+		for _, r := range code {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.') {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return code
+		}
+	}
+	return ""
+}
 
 type UpstreamHTTPError struct {
 	Context    string

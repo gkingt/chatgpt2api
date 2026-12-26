@@ -37,6 +37,22 @@ func (r *Repository) Files(ctx context.Context, kind string) ([]File, error) {
 	return items, err
 }
 
+// ExpiredCandidateFiles 只查询过期清理所需的最小列并提前按截止边界过滤，
+// 避免每 30 分钟全量拉取并倒序排序所有图片记录（含大文本 prompt）。
+func (r *Repository) ExpiredCandidateFiles(ctx context.Context, kind string, cutoffCreatedAt string, cutoffDate string) ([]File, error) {
+	db := r.db.WithContext(ctx).Select("id", "path", "date", "created_at")
+	if kind != "" {
+		db = db.Where("kind = ?", kind)
+	}
+	db = db.Where(
+		"(created_at <> '' AND created_at < ?) OR (date <> '' AND date < ?)",
+		cutoffCreatedAt, cutoffDate,
+	)
+	var items []File
+	err := db.Find(&items).Error
+	return items, err
+}
+
 func (r *Repository) File(ctx context.Context, path string) (File, error) {
 	var item File
 	if err := r.db.WithContext(ctx).Where("path = ?", path).First(&item).Error; err != nil {

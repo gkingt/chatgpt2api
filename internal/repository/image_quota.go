@@ -351,9 +351,15 @@ func (r *Repository) FinishImageLease(ctx context.Context, lease ImageLease, out
 		if res.Error != nil {
 			return res.Error
 		}
-		if err := tx.Where("id = ?", lease.AccountID).First(&a).Error; err != nil {
+		var rows []Account
+		if err := tx.Where("id = ?", lease.AccountID).Limit(1).Find(&rows).Error; err != nil {
 			return err
 		}
+		if len(rows) == 0 {
+			// 账号已被并发删除（如 401 自动清理），租约自然失效，幂等返回。
+			return nil
+		}
+		a = rows[0]
 		if res.RowsAffected == 0 {
 			return nil
 		}

@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"image"
 	"image/png"
 	"io"
 	"mime"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -48,12 +50,29 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string, pr
 	if len(prompts) > 0 {
 		prompt = strings.TrimSpace(prompts[0])
 	}
+	if err := ctx.Err(); err != nil {
+		return StoredImage{}, err
+	}
 	digest := md5.Sum(data)
 	now := time.Now()
-	rel := filepath.ToSlash(filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), strconvTime(now)+"_"+hex.EncodeToString(digest[:])+".png"))
+	var nonce [6]byte
+	_, _ = rand.Read(nonce[:])
+	rel := filepath.ToSlash(filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), strconvTime(now)+"_"+hex.EncodeToString(digest[:])+"_"+hex.EncodeToString(nonce[:])+".png"))
 	settings := s.config.Image.Storage
 	local, webdav := settings.Mode != "webdav", settings.Enabled && (settings.Mode == "webdav" || settings.Mode == "both")
 	remote := ""
+	localCreatedPath := ""
+	webdavCreatedRel := ""
+	cleanupCreated := func() {
+		if localCreatedPath != "" {
+			_ = os.Remove(localCreatedPath)
+		}
+		if webdavCreatedRel != "" {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = s.webdavWithContext(cleanupCtx).Remove(webdavCreatedRel)
+		}
+	}
 	if local {
 		path, err := s.path(rel)
 		if err != nil {
@@ -62,17 +81,33 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string, pr
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 			return StoredImage{}, err
 		}
-		if err := os.WriteFile(path, data, 0644); err != nil {
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err != nil {
 			return StoredImage{}, err
 		}
+		_, writeErr := file.Write(data)
+		closeErr := file.Close()
+		if writeErr != nil {
+			_ = os.Remove(path)
+			return StoredImage{}, writeErr
+		}
+		if closeErr != nil {
+			_ = os.Remove(path)
+			return StoredImage{}, closeErr
+		}
+		localCreatedPath = path
 	}
 	if webdav {
-		client := s.webdav()
-		if err := client.MkdirAll(filepath.ToSlash(filepath.Dir(filepath.Join(settings.WebDAVRootPath, rel))), 0755); err != nil {
+		client := s.webdavWithContext(ctx)
+		remoteRel := filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, rel))
+		if err := client.MkdirAll(filepath.ToSlash(filepath.Dir(remoteRel)), 0755); err != nil {
+			cleanupCreated()
 			return StoredImage{}, err
 		}
-		remote = strings.TrimSuffix(settings.WebDAVURL, "/") + "/" + filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, rel))
-		if err := client.Write(filepath.ToSlash(filepath.Join(settings.WebDAVRootPath, rel)), data, 0644); err != nil {
+		remote = strings.TrimSuffix(settings.WebDAVURL, "/") + "/" + remoteRel
+		webdavCreatedRel = remoteRel
+		if err := client.Write(remoteRel, data, 0644); err != nil {
+			cleanupCreated()
 			return StoredImage{}, err
 		}
 	}
@@ -88,6 +123,7 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string, pr
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.repo.SaveFile(ctx, item); err != nil {
+		cleanupCreated()
 		return StoredImage{}, err
 	}
 	public := settings.PublicBaseURL
@@ -429,11 +465,17 @@ func (s *ImageService) Compress() (map[string]int64, error) {
 }
 
 func (s *ImageService) Cleanup(ctx context.Context, targetMB int64, dryRun bool) (map[string]any, error) {
-	stats, err := s.Stats()
+	if err := os.MkdirAll(s.root, 0755); err != nil {
+		return nil, err
+	}
+	_, freeBytes, err := diskUsage(s.root)
 	if err != nil {
 		return nil, err
 	}
-	free := int64(stats["disk_free_mb"].(uint64))
+	free := int64(freeBytes / 1024 / 1024)
+	if free >= targetMB {
+		return map[string]any{"removed": 0, "freed_mb": int64(0), "target_free_mb": targetMB, "current_free_mb": free, "done": true, "dry_run": dryRun}, nil
+	}
 	items, err := s.localImages()
 	if err != nil {
 		return nil, err
@@ -505,7 +547,14 @@ func (s *ImageService) CleanupExpired(ctx context.Context) error {
 	if s.repo == nil {
 		return nil
 	}
-	items, err := s.repo.Files(ctx, "image")
+	// SQL 层放宽 24 小时余量以兼容本地时区与历史格式，再由 imageCreatedBefore 做精确判定。
+	sqlCutoff := cutoffTime.Add(24 * time.Hour)
+	items, err := s.repo.ExpiredCandidateFiles(
+		ctx,
+		"image",
+		sqlCutoff.Format("2006-01-02 15:04:05"),
+		sqlCutoff.Format("2006-01-02"),
+	)
 	if err != nil {
 		return err
 	}
@@ -547,9 +596,32 @@ func (s *ImageService) path(rel string) (string, error) {
 	}
 	return path, nil
 }
+type ctxRoundTripper struct {
+	ctx  context.Context
+	base http.RoundTripper
+}
+
+func (rt ctxRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := rt.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(req.Clone(rt.ctx))
+}
+
 func (s *ImageService) webdav() *gowebdav.Client {
 	settings := s.config.Image.Storage
-	return gowebdav.NewClient(settings.WebDAVURL, settings.WebDAVUsername, settings.WebDAVPassword)
+	client := gowebdav.NewClient(settings.WebDAVURL, settings.WebDAVUsername, settings.WebDAVPassword)
+	client.SetTimeout(60 * time.Second)
+	return client
+}
+
+func (s *ImageService) webdavWithContext(ctx context.Context) *gowebdav.Client {
+	client := s.webdav()
+	if ctx != nil {
+		client.SetTransport(ctxRoundTripper{ctx: ctx, base: http.DefaultTransport})
+	}
+	return client
 }
 
 type localImage struct {

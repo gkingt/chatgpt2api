@@ -19,7 +19,18 @@ import (
 	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
 )
 
-const codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
+const (
+	codexClientID               = "app_EMoamEEZ73f0CkXaXp7hrann"
+	scheduledProbeLimit         = 3
+	scheduledProbeCooldown      = 30 * time.Minute
+	scheduledProbeRetryCooldown = 5 * time.Minute
+	scheduledProbeMinAge        = 2 * time.Minute
+)
+
+type emailLockEntry struct {
+	sem  chan struct{}
+	refs int
+}
 
 type AccountService struct {
 	repo           *repository.Repository
@@ -27,11 +38,20 @@ type AccountService struct {
 	backendBaseURL string
 	oauthBaseURL   string
 	locksMu        sync.Mutex
-	locks          map[string]*sync.Mutex
+	locks          map[string]*emailLockEntry
+	probeMu        sync.Mutex
+	probeNextAt    map[int64]time.Time
+	probeLastAt    map[int64]time.Time
 }
 
 func NewAccountService(repo *repository.Repository, proxy *ProxyService) *AccountService {
-	return &AccountService{repo: repo, proxy: proxy, locks: map[string]*sync.Mutex{}}
+	return &AccountService{
+		repo:        repo,
+		proxy:       proxy,
+		locks:       map[string]*emailLockEntry{},
+		probeNextAt: map[int64]time.Time{},
+		probeLastAt: map[int64]time.Time{},
+	}
 }
 
 // WithUpstreamBaseURLs 允许在测试中覆盖 ChatGPT 后端与 OAuth 刷新服务地址。
@@ -41,19 +61,42 @@ func (s *AccountService) WithUpstreamBaseURLs(backendBaseURL string, oauthBaseUR
 	return s
 }
 
-func (s *AccountService) emailLock(email string) *sync.Mutex {
+func (s *AccountService) acquireEmailLock(ctx context.Context, email string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	key := strings.ToLower(strings.TrimSpace(email))
 	s.locksMu.Lock()
-	defer s.locksMu.Unlock()
 	if s.locks == nil {
-		s.locks = map[string]*sync.Mutex{}
+		s.locks = map[string]*emailLockEntry{}
 	}
-	mu, ok := s.locks[key]
+	entry, ok := s.locks[key]
 	if !ok {
-		mu = &sync.Mutex{}
-		s.locks[key] = mu
+		entry = &emailLockEntry{sem: make(chan struct{}, 1)}
+		s.locks[key] = entry
 	}
-	return mu
+	entry.refs++
+	s.locksMu.Unlock()
+
+	releaseRef := func() {
+		s.locksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.locks[key] == entry {
+			delete(s.locks, key)
+		}
+		s.locksMu.Unlock()
+	}
+
+	select {
+	case entry.sem <- struct{}{}:
+		return func() {
+			<-entry.sem
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
 }
 
 func (s *AccountService) DailyLimit() int {
@@ -448,12 +491,154 @@ func (s *AccountService) RefreshScheduled(ctx context.Context) error {
 	// 每轮最多同步 1 个标记为 free 的正常号，自动修正升级 Plus 后旧 JWT 遗留的套餐标签（非致命）。
 	if len(planSync) > 0 {
 		item := planSync[0]
-		plan, acctID, err := chatgpt.NewOpenAIBackendAPI(item.AccessToken, item.Proxy, s.proxy, s.proxy.config).WithAccountID(item.AccountID).AccountPlan(ctx)
+		planClient := s.newBackendAPI(item, item.AccessToken)
+		plan, acctID, err := planClient.AccountPlan(ctx)
+		planClient.Close()
 		if err == nil && plan != "" && (plan != item.Type || (acctID != "" && item.AccountID == "")) {
 			_, _ = s.repo.RecordAccountHealthCheck(ctx, item.ID, plan, acctID, 0, "")
 		}
 	}
+	s.probeUnverifiedAccounts(ctx, items, now)
 	return nil
+}
+
+// probeUnverifiedAccounts 每轮低噪音抽检少量从未成功过的正常账号，
+// 按「从未探测 / 最久未探测」公平轮转并在锁内原子预占名额，
+// 及时清理注册后即被上游吊销（token_revoked）的死号，避免它们虚占额度或造成队列饥饿。
+func (s *AccountService) probeUnverifiedAccounts(ctx context.Context, items []repository.Account, now time.Time) {
+	liveIDs := make(map[int64]struct{}, len(items))
+	type probeCandidate struct {
+		item   repository.Account
+		lastAt time.Time
+	}
+	candidates := make([]probeCandidate, 0)
+
+	s.probeMu.Lock()
+	if s.probeNextAt == nil {
+		s.probeNextAt = map[int64]time.Time{}
+	}
+	if s.probeLastAt == nil {
+		s.probeLastAt = map[int64]time.Time{}
+	}
+	for _, item := range items {
+		liveIDs[item.ID] = struct{}{}
+		if item.Status != "正常" || item.Email == nil || *item.Email == "" || item.Success > 0 {
+			continue
+		}
+		if nextAt, ok := s.probeNextAt[item.ID]; ok && now.Before(nextAt) {
+			continue
+		}
+		if item.Fail == 0 {
+			if created, err := accountTime(item.CreatedAt); err == nil && now.Sub(created) < scheduledProbeMinAge {
+				continue
+			}
+		}
+		candidates = append(candidates, probeCandidate{
+			item:   item,
+			lastAt: s.probeLastAt[item.ID],
+		})
+	}
+	for id := range s.probeNextAt {
+		if _, ok := liveIDs[id]; !ok {
+			delete(s.probeNextAt, id)
+		}
+	}
+	for id := range s.probeLastAt {
+		if _, ok := liveIDs[id]; !ok {
+			delete(s.probeLastAt, id)
+		}
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].lastAt.IsZero() != candidates[j].lastAt.IsZero() {
+			return candidates[i].lastAt.IsZero()
+		}
+		if !candidates[i].lastAt.Equal(candidates[j].lastAt) {
+			return candidates[i].lastAt.Before(candidates[j].lastAt)
+		}
+		if (candidates[i].item.Fail > 0) != (candidates[j].item.Fail > 0) {
+			return candidates[i].item.Fail > 0
+		}
+		ti, errI := accountTime(candidates[i].item.CreatedAt)
+		tj, errJ := accountTime(candidates[j].item.CreatedAt)
+		if errI == nil && errJ == nil && !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return candidates[i].item.ID < candidates[j].item.ID
+	})
+
+	limit := min(scheduledProbeLimit, len(candidates))
+	selected := make([]repository.Account, 0, limit)
+	for _, candidate := range candidates[:limit] {
+		// 锁内原子预占名额并设置短退避，既防止并发重复探测，又防止瞬时网络故障号阻塞后续队列。
+		s.probeLastAt[candidate.item.ID] = now
+		s.probeNextAt[candidate.item.ID] = now.Add(scheduledProbeRetryCooldown)
+		selected = append(selected, candidate.item)
+	}
+	s.probeMu.Unlock()
+
+	for _, item := range selected {
+		if ctx.Err() != nil {
+			return
+		}
+		s.probeSingleAccount(ctx, item, now)
+	}
+}
+
+func (s *AccountService) markProbeHealthy(id int64, now time.Time) {
+	s.probeMu.Lock()
+	if s.probeNextAt == nil {
+		s.probeNextAt = map[int64]time.Time{}
+	}
+	if s.probeLastAt == nil {
+		s.probeLastAt = map[int64]time.Time{}
+	}
+	s.probeLastAt[id] = now
+	s.probeNextAt[id] = now.Add(scheduledProbeCooldown)
+	s.probeMu.Unlock()
+}
+
+func (s *AccountService) probeSingleAccount(ctx context.Context, item repository.Account, now time.Time) {
+	current, err := s.repo.AccountByID(ctx, item.ID)
+	if err != nil || current.Status != "正常" || current.Email == nil || *current.Email == "" || current.Success > 0 {
+		return
+	}
+	email := *current.Email
+	active := current.AccessToken
+	check := func(acct repository.Account, token string) error {
+		client := s.newBackendAPI(acct, token)
+		defer client.Close()
+		_, err := client.Me(ctx)
+		return err
+	}
+	err = check(current, active)
+	if err == nil {
+		s.markProbeHealthy(current.ID, now)
+		return
+	}
+	if !invalidTokenError(err) {
+		return
+	}
+	refreshed, authFailed, refreshErr := s.refreshTokenForEmail(ctx, email, active, true, 0)
+	if refreshErr == nil && refreshed != "" && refreshed != active {
+		updated, getErr := s.repo.AccountByID(ctx, current.ID)
+		if getErr != nil {
+			return
+		}
+		active = refreshed
+		err = check(updated, active)
+		if err == nil {
+			s.markProbeHealthy(current.ID, now)
+			return
+		}
+		if !invalidTokenError(err) {
+			return
+		}
+	} else if !authFailed {
+		// 刷新遇瞬时网络/代理错误，绝不误删或标异常。
+		return
+	}
+	s.MarkInvalidIfTokenMatches(ctx, current.ID, active, err.Error())
 }
 
 // refreshTokenForEmail 按邮箱串行化 OAuth RT 刷新，避免并发重放旧 RT 导致 Auth0 吊销会话家族。
@@ -464,9 +649,11 @@ func (s *AccountService) refreshTokenForEmail(ctx context.Context, email string,
 	if email == "" {
 		return "", false, repository.ErrNotFound
 	}
-	mu := s.emailLock(email)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock, err := s.acquireEmailLock(ctx, email)
+	if err != nil {
+		return "", false, err
+	}
+	defer unlock()
 
 	current, err := s.repo.AccountByEmail(ctx, email)
 	if err != nil {
@@ -559,9 +746,13 @@ func (s *AccountService) refreshTokenForEmail(ctx context.Context, email string,
 	}
 	updated.LastRefreshAt = stringPointer(time.Now().UTC().Format(time.RFC3339))
 	updated.LastError = nil
-	saved, replaced, err := s.repo.ReplaceAccountTokenIfMatches(ctx, current.ID, current.AccessToken, updated)
+	// OAuth 响应已成功返回并可能轮换了新 refresh_token，使用独立短超时 Context 完成落库，
+	// 避免批次取消或轮询截止时间恰好到来导致新凭据丢失、旧 RT 失效进而误杀账号。
+	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelPersist()
+	saved, replaced, err := s.repo.ReplaceAccountTokenIfMatches(persistCtx, current.ID, current.AccessToken, updated)
 	if err != nil {
-		s.recordRefreshError(ctx, current.AccessToken, err.Error())
+		s.recordRefreshError(persistCtx, current.AccessToken, err.Error())
 		return current.AccessToken, false, err
 	}
 	if !replaced {
@@ -742,28 +933,37 @@ func (s *AccountService) RemoveInvalid(ctx context.Context, token string) {
 	s.MarkInvalidIfTokenMatches(ctx, item.ID, token, "")
 }
 
-// MarkInvalidIfTokenMatches 仅当数据库中该账号仍持有失效的 failedToken 时才执行删除/标异常，
-// 防止并发旧 401 响应破坏刚刚刷新或重新导入的新凭据。
+// MarkInvalidIfTokenMatches 仅当数据库中该账号仍持有失效的 failedToken 时原子执行删除/标异常，
+// 使用独立短超时 Context 避免批次取消打断已确认的死号持久化，并记录数据库异常。
 func (s *AccountService) MarkInvalidIfTokenMatches(ctx context.Context, id int64, failedToken string, reason string) {
-	current, err := s.repo.AccountByID(ctx, id)
-	if err != nil || current.AccessToken != failedToken {
+	if failedToken == "" {
 		return
 	}
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	if s.proxy.config.Account.AutoRemoveInvalid {
-		if current.Email != nil && *current.Email != "" {
-			_, _ = s.repo.DeleteAccounts(ctx, []string{*current.Email})
+		if _, err := s.repo.DeleteAccountIfTokenMatches(persistCtx, id, failedToken); err != nil {
+			log.Printf("自动删除失效账号失败 (id=%d): %v", id, err)
 		}
 		return
 	}
-	_, _ = s.repo.MarkAccountAbnormalIfTokenMatches(ctx, id, failedToken, reason)
+	if _, err := s.repo.MarkAccountAbnormalIfTokenMatches(persistCtx, id, failedToken, reason); err != nil {
+		log.Printf("标记异常账号失败 (id=%d): %v", id, err)
+	}
 }
 
 func invalidTokenError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, chatgpt.ErrTokenInvalidated) {
+		return true
+	}
 	var upstreamError *chatgpt.UpstreamHTTPError
-	return errors.Is(err, chatgpt.ErrTokenInvalidated) || errors.As(err, &upstreamError) && upstreamError.StatusCode == http.StatusUnauthorized
+	if errors.As(err, &upstreamError) && upstreamError.StatusCode == http.StatusUnauthorized {
+		return upstreamError.Context != "image download" && upstreamError.Context != "image upload"
+	}
+	return false
 }
 
 func tokenExpiresWithin(token string, window time.Duration) bool {

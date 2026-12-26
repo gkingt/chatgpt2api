@@ -495,9 +495,10 @@ func conversationAttachments(messages []map[string]any) ([]string, []string) {
 
 // Conversation 读取会话详情。网页端主路径是复数接口并返回 messages；
 // 若该接口不可用再回退到 bundle 里的单数接口（返回 mapping 节点树）。
+// 主接口已明确返回令牌失效或请求已取消/超时时直接返回，避免被备用接口的其他错误覆盖。
 func (u *OpenAIBackendAPI) Conversation(ctx context.Context, id string) (map[string]any, error) {
 	response, err := u.requestRetry(ctx, http.MethodGet, "/backend-api/conversations/"+id+"?num_turns=10&include_has_versions=true", nil, nil)
-	if err != nil {
+	if err != nil && ctx.Err() == nil && !errors.Is(err, ErrTokenInvalidated) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		response, err = u.requestRetry(ctx, http.MethodGet, "/backend-api/conversation/"+id+"?include_model_switcher_metadata=false", nil, nil)
 	}
 	if err != nil {
@@ -518,33 +519,111 @@ func (u *OpenAIBackendAPI) DeleteConversation(ctx context.Context, id string) er
 	return err
 }
 
-func (u *OpenAIBackendAPI) PollImages(ctx context.Context, conversationID string) ([]string, error) {
-	time.Sleep(time.Duration(u.options.ImagePollInitialWait * float64(time.Second)))
-	return u.PollImagesFor(ctx, conversationID, time.Duration(u.options.ImagePollTimeoutSeconds)*time.Second)
+// PollConversationState 保存单次轮询解析出的图片 ID、异步助手文本和脱敏结构摘要。
+type PollConversationState struct {
+	ImageIDs       []string
+	AssistantText  string
+	ToolInProgress bool
+	LastRole       string
+	LastStatus     string
+	MessageCount   int
+	HasImagePtr    bool
 }
+
+func (u *OpenAIBackendAPI) PollImages(ctx context.Context, conversationID string) ([]string, error) {
+	ids, _, _, err := u.PollImagesWithInspect(
+		ctx,
+		conversationID,
+		time.Duration(u.options.ImagePollInitialWait*float64(time.Second)),
+		time.Duration(u.options.ImagePollTimeoutSeconds)*time.Second,
+		nil,
+	)
+	return ids, err
+}
+
 func (u *OpenAIBackendAPI) PollImagesFor(ctx context.Context, conversationID string, timeout time.Duration) ([]string, error) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		ids, err := u.ImageIDs(ctx, conversationID)
-		if err != nil {
-			return nil, err
-		}
-		if len(ids) > 0 {
-			return ids, nil
-		}
+	ids, _, _, err := u.PollImagesWithInspect(ctx, conversationID, 0, timeout, nil)
+	return ids, err
+}
+
+// PollImagesWithInspect 按给定首次等待和超时预算轮询图片；
+// 若提供 inspect 回调且其返回非 nil 错误（如异步出现明确拒图/限流文案），立即中止轮询。
+func (u *OpenAIBackendAPI) PollImagesWithInspect(
+	ctx context.Context,
+	conversationID string,
+	initialWait time.Duration,
+	timeout time.Duration,
+	inspect func(PollConversationState) error,
+) ([]string, PollConversationState, int, error) {
+	var lastState PollConversationState
+	pollCount := 0
+	if initialWait > 0 {
+		timer := time.NewTimer(initialWait)
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(time.Duration(u.options.ImagePollIntervalSeconds * float64(time.Second))):
+			timer.Stop()
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, lastState, pollCount, ErrImagePollTimeout
+			}
+			return nil, lastState, pollCount, ctx.Err()
+		case <-timer.C:
 		}
 	}
-	return nil, errors.New("ChatGPT 生图超时")
+	if timeout <= 0 {
+		return nil, lastState, pollCount, ErrImagePollTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		pollCount++
+		state, err := u.InspectConversation(ctx, conversationID)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == context.DeadlineExceeded {
+				return nil, lastState, pollCount, ErrImagePollTimeout
+			}
+			return nil, lastState, pollCount, err
+		}
+		lastState = state
+		if len(state.ImageIDs) > 0 {
+			return state.ImageIDs, state, pollCount, nil
+		}
+		if inspect != nil {
+			if stopErr := inspect(state); stopErr != nil {
+				return nil, state, pollCount, stopErr
+			}
+		}
+		interval := time.Duration(u.options.ImagePollIntervalSeconds * float64(time.Second))
+		if remaining := time.Until(deadline); remaining <= 0 {
+			break
+		} else if interval > remaining {
+			interval = remaining
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, lastState, pollCount, ErrImagePollTimeout
+			}
+			return nil, lastState, pollCount, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, lastState, pollCount, ErrImagePollTimeout
 }
 
 // ImageIDs 读取会话一次，返回其中已生成的图片 ID。
 func (u *OpenAIBackendAPI) ImageIDs(ctx context.Context, conversationID string) ([]string, error) {
 	detail, err := u.Conversation(ctx, conversationID)
 	return generatedImageIDs(detail), err
+}
+
+// InspectConversation 读取会话一次，返回生成图片 ID、异步助手回复文本与脱敏状态摘要。
+func (u *OpenAIBackendAPI) InspectConversation(ctx context.Context, conversationID string) (PollConversationState, error) {
+	detail, err := u.Conversation(ctx, conversationID)
+	if err != nil {
+		return PollConversationState{}, err
+	}
+	return inspectConversationDetail(detail), nil
 }
 
 func (u *OpenAIBackendAPI) Upload(ctx context.Context, data []byte, width int, height int, contentType string, filenames ...string) (map[string]any, error) {
@@ -874,8 +953,7 @@ func (u *OpenAIBackendAPI) requestBody(ctx context.Context, method string, path 
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		if response.StatusCode == http.StatusUnauthorized {
-			response.Body.Close()
-			return nil, ErrTokenInvalidated
+			return nil, tokenInvalidatedError(response)
 		}
 		return nil, responseError(path, response)
 	}
@@ -1028,6 +1106,79 @@ func messageCreateTime(message map[string]any) float64 {
 	default:
 		return 0
 	}
+}
+
+func inspectConversationDetail(detail map[string]any) PollConversationState {
+	messages := conversationMessages(detail)
+	state := PollConversationState{
+		ImageIDs:     generatedImageIDs(detail),
+		MessageCount: len(messages),
+	}
+	// 仅考察最后一个 user 轮次之后的消息，避免历史轮次文案误触发当前轮次的终止判定。
+	turnStart := 0
+	for i, message := range messages {
+		author, _ := message["author"].(map[string]any)
+		if role, _ := author["role"].(string); role == "user" {
+			turnStart = i + 1
+		}
+	}
+	var assistantParts []string
+	lastAssistantIdx := -1
+	lastToolIdx := -1
+	for i, message := range messages {
+		author, _ := message["author"].(map[string]any)
+		role, _ := author["role"].(string)
+		status, _ := message["status"].(string)
+		if role != "" {
+			state.LastRole = role
+		}
+		if status != "" {
+			state.LastStatus = status
+		}
+		content, _ := message["content"].(map[string]any)
+		parts, _ := content["parts"].([]any)
+		for _, raw := range parts {
+			if part, ok := raw.(map[string]any); ok && part["content_type"] == "image_asset_pointer" {
+				state.HasImagePtr = true
+			}
+		}
+		if i < turnStart {
+			continue
+		}
+		recipient, _ := message["recipient"].(string)
+		if role == "tool" || (role == "assistant" && recipient != "" && recipient != "all") {
+			lastToolIdx = i
+			if status == "in_progress" {
+				state.ToolInProgress = true
+			}
+			continue
+		}
+		if role == "assistant" && (recipient == "" || recipient == "all") {
+			if status == "in_progress" {
+				state.ToolInProgress = true
+				continue
+			}
+			// 仅在消息已完成（或兼容缺少 status 字段的历史格式）时提取终止候选文案。
+			if status != "" && !strings.HasPrefix(status, "finished") {
+				continue
+			}
+			for _, raw := range parts {
+				if text, ok := raw.(string); ok {
+					if trimmed := strings.TrimSpace(text); trimmed != "" {
+						assistantParts = append(assistantParts, trimmed)
+						lastAssistantIdx = i
+					}
+				}
+			}
+		}
+	}
+	if lastToolIdx > lastAssistantIdx {
+		state.ToolInProgress = true
+	}
+	if !state.ToolInProgress && len(assistantParts) > 0 {
+		state.AssistantText = strings.Join(assistantParts, "\n")
+	}
+	return state
 }
 
 func generatedImageIDs(detail map[string]any) []string {
