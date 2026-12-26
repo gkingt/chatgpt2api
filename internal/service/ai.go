@@ -83,14 +83,15 @@ type ImageResult struct {
 	Height        int
 }
 type ImageError struct {
-	Err            error
-	Status         int
-	Type           string
-	Code           string
-	Param          any
-	ConversationID string
-	AccountEmail   string
-	RetryAfter     int
+	Err               error
+	Status            int
+	Type              string
+	Code              string
+	Param             any
+	ConversationID    string
+	AccountEmail      string
+	RetryAfter        int
+	invalidEliminated bool
 }
 
 func (e *ImageError) Error() string { return e.Err.Error() }
@@ -439,11 +440,16 @@ func (s *AIService) generateImageWithSettings(ctx context.Context, request Image
 			refreshed, authFailed, refreshErr := s.accounts.RefreshTokenAfter401(ctx, lease)
 			if refreshErr == nil && refreshed != "" && refreshed != activeToken {
 				activeToken = refreshed
+				lease.AccessToken = activeToken
 				data, err = chatgpt.NewCodexAPI(activeToken, chatgpt.CodexBaseURL, lease.Proxy, s.proxy).WithAccountID(lease.AccountIDHeader).StartImageGen(ctx, request.Prompt, settings.Image.CodexModel, settings.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
 			} else if authFailed {
-				s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
+				eliminated := s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
+				if eliminated {
+					s.accounts.TriggerHealthProbe()
+				}
 				imageErr := newImageError(err)
 				imageErr.AccountEmail = email
+				imageErr.invalidEliminated = eliminated
 				return ImageResult{}, lease.AccountID, true, true, imageErr
 			} else {
 				// 刷新遇瞬时网络/代理错误或未确认令牌失效，绝不标异常或删号，保留可换号重试。
@@ -454,9 +460,13 @@ func (s *AIService) generateImageWithSettings(ctx context.Context, request Image
 		}
 		if err != nil {
 			if invalidTokenError(err) {
-				s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
+				eliminated := s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
+				if eliminated {
+					s.accounts.TriggerHealthProbe()
+				}
 				imageErr := newImageError(err)
 				imageErr.AccountEmail = email
+				imageErr.invalidEliminated = eliminated
 				return ImageResult{}, lease.AccountID, true, true, imageErr
 			}
 			if decision := ClassifyUpstreamLimitError(err, time.Now().UTC()); decision.Matched {
@@ -530,9 +540,13 @@ func (s *AIService) generateImageWithSettings(ctx context.Context, request Image
 					return nil
 				})
 			} else if authFailed {
-				s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
+				eliminated := s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
+				if eliminated {
+					s.accounts.TriggerHealthProbe()
+				}
 				imageErr := newImageError(err)
 				imageErr.AccountEmail = email
+				imageErr.invalidEliminated = eliminated
 				return ImageResult{}, lease.AccountID, true, true, imageErr
 			} else {
 				// 刷新遇瞬时网络/代理错误或未确认令牌失效，绝不标异常或删号，保留可换号重试。
@@ -543,9 +557,13 @@ func (s *AIService) generateImageWithSettings(ctx context.Context, request Image
 		}
 		if err != nil {
 			if invalidTokenError(err) {
-				s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
+				eliminated := s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
+				if eliminated {
+					s.accounts.TriggerHealthProbe()
+				}
 				imageErr := newImageError(err)
 				imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
+				imageErr.invalidEliminated = eliminated
 				return ImageResult{}, lease.AccountID, true, true, imageErr
 			}
 			if decision := ClassifyUpstreamLimitError(err, time.Now().UTC()); decision.Matched {
@@ -605,7 +623,9 @@ func (s *AIService) generateImageWithSettings(ctx context.Context, request Image
 					return false, true, err
 				}
 			}
-			s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
+			if s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error()) {
+				s.accounts.TriggerHealthProbe()
+			}
 			return true, true, err
 		}
 
@@ -747,7 +767,10 @@ func (s *AIService) generateImageWithSettings(ctx context.Context, request Image
 	return result, lease.AccountID, false, false, nil
 }
 
-const maxPostConvRedraws = 2
+const (
+	maxPostConvRedraws     = 2
+	maxPreConvInvalidSkips = 25
+)
 
 type pollAssistantStopError struct {
 	text     string
@@ -841,7 +864,8 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 			defer wait.Done()
 			excludedIDs := []int64{}
 			excludedSet := map[int64]bool{}
-			limited := false
+			limitedAttempts := 0
+			preConvInvalidSkips := 0
 			transientAttempts := 0
 			postConvRedraws := 0
 			lastRetryAfter := 0
@@ -866,6 +890,16 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 					failBatch(err)
 					return
 				}
+				// 建会话前确认失效且已原子清理的死号走独立快速剔除预算，不消耗正常限流换号配额。
+				if accountSwitched && ie != nil && ie.ConversationID == "" && ie.invalidEliminated {
+					preConvInvalidSkips++
+					if preConvInvalidSkips > maxPreConvInvalidSkips {
+						failBatch(err)
+						return
+					}
+					callLog.Add("账号令牌失效切换其他账号重试", map[string]any{"position": index, "switch": preConvInvalidSkips, "max_attempts": maxPreConvInvalidSkips, "error": err.Error()})
+					continue
+				}
 				if ie != nil && ie.ConversationID != "" && ie.Status != http.StatusTooManyRequests {
 					if postConvRedraws >= maxPostConvRedraws {
 						failBatch(err)
@@ -873,17 +907,17 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 					}
 					postConvRedraws++
 				}
-				limited = limited || accountSwitched
-				if limited && len(excludedIDs) >= maxAccountAttempts {
-					failBatch(err)
-					return
-				}
 				if accountSwitched {
+					limitedAttempts++
+					if limitedAttempts >= maxAccountAttempts {
+						failBatch(err)
+						return
+					}
 					switchMsg := "账号限流切换其他账号重试"
 					if invalidTokenError(err) {
 						switchMsg = "账号令牌失效切换其他账号重试"
 					}
-					callLog.Add(switchMsg, map[string]any{"position": index, "switch": len(excludedIDs), "max_attempts": maxAccountAttempts, "error": err.Error()})
+					callLog.Add(switchMsg, map[string]any{"position": index, "switch": limitedAttempts, "max_attempts": maxAccountAttempts, "error": err.Error()})
 					continue
 				}
 				if transientAttempts >= image.AccountRetries {

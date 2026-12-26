@@ -128,7 +128,9 @@ class GoGatewayAccountBridge:
         if resp.status_code < 200 or resp.status_code >= 300:
             raise RuntimeError(f"Go gateway rejected /api/accounts: HTTP {resp.status_code} {resp.text[:300]}")
         data = resp.json()
-        return data if isinstance(data, dict) else {"added": len(wire_payloads), "skipped": 0, "refreshed": 0, "errors": []}
+        if not isinstance(data, dict):
+            raise RuntimeError("Go gateway /api/accounts returned invalid payload")
+        return data
 
     def _append_pending(self, payloads: list[dict[str, Any]]) -> None:
         with self._lock:
@@ -305,7 +307,7 @@ class GoGatewayAccountBridge:
                         "ts": now_ts,
                     }
             added_raw = gateway_result.get("added")
-            added = int(added_raw) if added_raw is not None else len(payloads)
+            added = int(added_raw) if added_raw is not None else 0
             return {
                 "added": added,
                 "skipped": int(gateway_result.get("skipped") or 0),
@@ -377,7 +379,7 @@ class GoGatewayAccountBridge:
             type(data.get(key)) is not int or data[key] < 0 for key in ("active", "quota")
         ):
             raise RuntimeError("Go gateway /api/accounts/summary returned invalid payload")
-        return {
+        result: dict[str, int] = {
             "total": int(data.get("total") or 0),
             "active": int(data.get("active") or 0),
             "limited": int(data.get("limited") or 0),
@@ -387,6 +389,11 @@ class GoGatewayAccountBridge:
             "today_images": int(data.get("today_images") or 0),
             "daily_limit": int(data.get("daily_limit") or 0),
         }
+        for key in ("verified_active", "verified_quota", "pending_count", "suspect_count"):
+            val = data.get(key)
+            if type(val) is int and val >= 0:
+                result[key] = val
+        return result
 
     def list_accounts(self) -> list[dict[str, Any]]:
         """分页拉取 Go 网关完整账号列表并校验 total 完整性；网关不可达/鉴权失败时显式抛错，绝不静默返回空池。"""

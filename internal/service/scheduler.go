@@ -19,7 +19,45 @@ type Scheduler struct {
 func NewScheduler(accounts *AccountService, images *ImageService, uploads *UploadService, tasks *TaskService, logs *LogService, config *config.Config) *Scheduler {
 	return &Scheduler{accounts: accounts, images: images, uploads: uploads, tasks: tasks, logs: logs, config: config}
 }
-func (s *Scheduler) Run(ctx context.Context) { go s.refreshAccounts(ctx); go s.cleanupImages(ctx) }
+func (s *Scheduler) Run(ctx context.Context) {
+	_ = s.accounts.BootstrapHealthStates(ctx)
+	go s.refreshAccounts(ctx)
+	go s.probeAccountHealth(ctx)
+	go s.cleanupImages(ctx)
+}
+
+func (s *Scheduler) probeAccountHealth(ctx context.Context) {
+	const (
+		probeInterval = 30 * time.Second
+		minWakeGap    = 5 * time.Second
+	)
+	ticker := time.NewTicker(probeInterval)
+	defer ticker.Stop()
+	lastRun := time.Time{}
+	wake := s.accounts.HealthWake()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		s.accounts.RunHealthProbeBatch(ctx)
+		lastRun = time.Now()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-wake:
+			if wait := minWakeGap - time.Since(lastRun); wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+		}
+	}
+}
 func (s *Scheduler) refreshAccounts(ctx context.Context) {
 	ticker := time.NewTicker(time.Duration(s.config.Account.RefreshIntervalMinute) * time.Minute)
 	defer ticker.Stop()

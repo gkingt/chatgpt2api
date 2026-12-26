@@ -135,9 +135,20 @@ func (r *Repository) AcquireImageAccount(ctx context.Context, filter ImageSelect
 		ImageCooldownUntil  int64
 		UploadCooldownUntil int64
 	}
-	db := eligibleImageAccounts(r.db.WithContext(ctx).Model(&Account{}), filter)
+	db := eligibleImageAccounts(r.db.WithContext(ctx).Model(&Account{}), filter).
+		Where("((image_cooldown_until > 0 AND image_inflight = 0) OR (image_cooldown_until = 0 AND image_inflight < ?))", concurrency)
+	if filter.NeedUpload {
+		if filter.codexRoute() {
+			db = db.Where("(is_codex = ? OR upload_cooldown_until = 0 OR upload_inflight = 0)", true)
+		} else {
+			db = db.Where("(upload_cooldown_until = 0 OR upload_inflight = 0)")
+		}
+	}
+	if filter.DailyLimit > 0 {
+		db = db.Where("(COALESCE(daily_image_date, '') <> ? OR daily_image_count + image_inflight < ?)", filter.Today, filter.DailyLimit)
+	}
 	if err := db.Select("id", "is_codex", "image_cooldown_until", "upload_cooldown_until").
-		Order("image_inflight ASC, COALESCE(last_used_at, '') ASC, id ASC").
+		Order("CASE health_state WHEN 'verified' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END ASC, image_inflight ASC, COALESCE(last_used_at, '') ASC, id ASC").
 		Limit(100).
 		Find(&candidates).Error; err != nil {
 		return ImageLease{}, false, err
@@ -371,6 +382,29 @@ func (r *Repository) FinishImageLease(ctx context.Context, lease ImageLease, out
 		case ImageOutcomeSuccess:
 			a.Success++
 			a.LastUsedAt = &nowStr
+			// 仅当本次成功使用的凭据仍与数据库当前 access_token 一致时才更新健康态，
+			// 避免旧 token 的迟到成功把同邮箱新导入的 pending 凭据误标为 verified。
+			if lease.AccessToken == "" || a.AccessToken == lease.AccessToken {
+				wasPending := a.HealthState != AccountHealthVerified
+				a.HealthState = AccountHealthVerified
+				a.LastVerifiedAt = nowUnix
+				a.HealthFailures = 0
+				if wasPending {
+					// 借用观察区/可疑号成功出图后立即转正，并在 15 分钟后再复检一次确认稳定；若存在更早的冷却前复核则保留。
+					recheck := nowUnix + 15*60
+					for _, until := range []int64{a.ImageCooldownUntil, a.UploadCooldownUntil} {
+						if until > nowUnix+120 {
+							candidate := until - 120
+							if candidate < recheck {
+								recheck = candidate
+							}
+						}
+					}
+					a.NextCheckAt = recheck
+				} else if a.NextCheckAt > 0 && a.NextCheckAt <= nowUnix {
+					a.NextCheckAt = 0
+				}
+			}
 			today := ShanghaiDay(outcome.Now)
 			if a.DailyImageDate == today {
 				a.DailyImageCount++
@@ -411,6 +445,13 @@ func (r *Repository) FinishImageLease(ctx context.Context, lease ImageLease, out
 			if until > a.ImageCooldownUntil {
 				a.ImageCooldownUntil = until
 			}
+			if until-nowUnix >= 30*60 {
+				// 长冷却到期前 2 分钟自动触发一次健康复核，填补老号在冷却期间失效的盲区。
+				recheck := max(until-120, nowUnix+300)
+				if a.NextCheckAt == 0 || recheck < a.NextCheckAt {
+					a.NextCheckAt = recheck
+				}
+			}
 			if reason := truncateReason(outcome.Reason); reason != "" {
 				a.CooldownReason = &reason
 			}
@@ -427,6 +468,12 @@ func (r *Repository) FinishImageLease(ctx context.Context, lease ImageLease, out
 			}
 			if until > a.UploadCooldownUntil {
 				a.UploadCooldownUntil = until
+			}
+			if until-nowUnix >= 30*60 {
+				recheck := max(until-120, nowUnix+300)
+				if a.NextCheckAt == 0 || recheck < a.NextCheckAt {
+					a.NextCheckAt = recheck
+				}
 			}
 			if reason := truncateReason(outcome.Reason); reason != "" {
 				a.CooldownReason = &reason
@@ -450,6 +497,7 @@ func (r *Repository) FinishImageLease(ctx context.Context, lease ImageLease, out
 			"daily_image_date", "daily_image_count",
 			"image_cooldown_until", "upload_cooldown_until",
 			"cooldown_reason", "image_cooldown_streak", "upload_cooldown_streak",
+			"health_state", "last_verified_at", "next_check_at", "health_failures",
 		).Updates(&a).Error
 	})
 	return a, err

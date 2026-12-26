@@ -135,3 +135,94 @@ def test_stale_summary_and_cooldown(service):
     service.update(AUTO)
     service.auto_start_if_quota_low(service._generation)
     summary.assert_not_called()
+
+
+def test_verified_quota_and_pending_backpressure(service):
+    service.update(AUTO)
+    summary = account_service.get_account_summary
+    with patch.object(service, "_start_locked") as start:
+        # 1. pending 积压达到上限（25）时暂停自动启动，防止死号永动机空转
+        summary.return_value = {
+            "quota": 500,
+            "active": 30,
+            "verified_quota": 20,
+            "verified_active": 2,
+            "pending_count": 25,
+        }
+        service.auto_start_if_quota_low(service._generation)
+        start.assert_not_called()
+
+        # 2. pending 消化后，虽然总 quota=300 >= 100，但真实可信 verified_quota=40 < 100，应及时触发补号
+        summary.return_value = {
+            "quota": 300,
+            "active": 12,
+            "verified_quota": 40,
+            "verified_active": 2,
+            "pending_count": 10,
+        }
+        service.auto_start_if_quota_low(service._generation)
+        start.assert_called_once()
+
+
+def test_gateway_summary_preserves_health_fields_end_to_end(service):
+    from unittest.mock import MagicMock
+    from services.account_service import GoGatewayAccountBridge
+
+    bridge = GoGatewayAccountBridge.__new__(GoGatewayAccountBridge)
+    bridge._session = MagicMock()
+    bridge._headers = lambda: {}
+    bridge._endpoint = lambda p: f"http://gateway.test{p}"
+
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.json.return_value = {
+        "total": 50,
+        "active": 30,
+        "limited": 20,
+        "abnormal": 0,
+        "disabled": 0,
+        "quota": 500,
+        "verified_active": 5,
+        "verified_quota": 40,
+        "pending_count": 25,
+        "suspect_count": 1,
+    }
+    bridge._session.get.return_value = resp
+
+    parsed = bridge.get_account_summary()
+    assert parsed["verified_active"] == 5
+    assert parsed["verified_quota"] == 40
+    assert parsed["pending_count"] == 25
+    assert parsed["suspect_count"] == 1
+
+    account_service.get_account_summary.return_value = parsed
+    metrics = service._pool_metrics()
+    assert metrics["current_quota"] == 40
+    assert metrics["current_available"] == 5
+    assert metrics["pending_count"] == 25
+
+
+def test_backpressure_pauses_without_stopping_and_resumes_when_drained(service):
+    service.update({"mode": "available", "target_available": 10, "check_interval": 1, "threads": 1})
+    summary = account_service.get_account_summary
+    # start() 读取第 1 次，循环内第 2 次背压暂缓提交（任务不退出），第 3 次积压消化恢复提交，第 4 次达标结束
+    summary.side_effect = [
+        {"quota": 500, "active": 30, "verified_quota": 20, "verified_active": 2, "pending_count": 25},
+        {"quota": 500, "active": 30, "verified_quota": 20, "verified_active": 2, "pending_count": 25},
+        {"quota": 200, "active": 10, "verified_quota": 40, "verified_active": 4, "pending_count": 5},
+        {"quota": 300, "active": 12, "verified_quota": 250, "verified_active": 10, "pending_count": 2},
+    ]
+    submitted_calls = []
+
+    def fake_worker(idx):
+        submitted_calls.append(idx)
+        return {"ok": True, "index": idx}
+
+    with patch("services.register_service.openai_register.worker", side_effect=fake_worker):
+        service.start()
+        service._runner.join(timeout=5)
+        assert not service._runner.is_alive()
+    assert len(submitted_calls) >= 1
+    assert summary.call_count >= 4
+
+

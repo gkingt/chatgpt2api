@@ -422,8 +422,8 @@ func TestRefreshScheduledProbesAndRemovesRevokedUnverifiedAccount(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	if err := accounts.RefreshScheduled(ctx); err != nil {
-		t.Fatalf("RefreshScheduled failed: %v", err)
+	if probed := accounts.RunHealthProbeBatch(ctx); probed == 0 {
+		t.Fatal("RunHealthProbeBatch expected to probe due accounts")
 	}
 	// 1. 确认 token_revoked + invalid_grant 的号已被删除
 	if _, err := repo.AccountByEmail(ctx, emRevoked); !errors.Is(err, repository.ErrNotFound) {
@@ -433,13 +433,11 @@ func TestRefreshScheduledProbesAndRemovesRevokedUnverifiedAccount(t *testing.T) 
 	if a, err := repo.AccountByEmail(ctx, emNetErr); err != nil || a.Status != "正常" {
 		t.Fatalf("transient oauth error account must stay normal: err=%v status=%q", err, a.Status)
 	}
-	// 3. 健康的未用号通过检查且 30 分钟冷却期内不重复探测
+	// 3. 健康的未用号通过检查且未到复检时间不重复探测
 	if a, err := repo.AccountByEmail(ctx, emHealthy); err != nil || a.Status != "正常" {
 		t.Fatalf("healthy account must stay normal: err=%v status=%q", err, a.Status)
 	}
-	if err := accounts.RefreshScheduled(ctx); err != nil {
-		t.Fatalf("second RefreshScheduled failed: %v", err)
-	}
+	accounts.RunHealthProbeBatch(ctx)
 	mu.Lock()
 	healthyProbes := meCalls[tokHealthy]
 	mu.Unlock()
@@ -622,14 +620,9 @@ func TestRefreshScheduledProbeFairRotationNoStarvation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 第 1 轮抽检前 3 个瞬时 502 故障号（均进入 5 分钟短退避）
-	if err := accounts.RefreshScheduled(ctx); err != nil {
-		t.Fatalf("round 1 failed: %v", err)
-	}
-	// 第 2 轮必须轮转到第 4 个死号并将其清理，绝不被前 3 个永久饿死
-	if err := accounts.RefreshScheduled(ctx); err != nil {
-		t.Fatalf("round 2 failed: %v", err)
-	}
+	// 独立健康巡检一轮可覆盖全部 4 个到期号（单批上限 8），前 3 个 502 故障号转 suspect 退避，第 4 个死号直接清理
+	accounts.RunHealthProbeBatch(ctx)
+	accounts.RunHealthProbeBatch(ctx)
 	if _, err := repo.AccountByEmail(ctx, em4); !errors.Is(err, repository.ErrNotFound) {
 		t.Fatalf("4th revoked account must be probed and removed without starvation, got err=%v", err)
 	}

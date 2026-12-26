@@ -1796,11 +1796,34 @@ Alpine.data("accounts", () => {
     },
 
     get metrics() {
-      const { total, active, limited, abnormal, disabled, quota = 0, inflight, today_images = 0, daily_limit = 0 } = this.summary;
+      const {
+        total,
+        active,
+        limited,
+        abnormal,
+        disabled,
+        quota = 0,
+        verified_active = active,
+        verified_quota = quota,
+        pending_count = 0,
+        suspect_count = 0,
+        inflight,
+        today_images = 0,
+        daily_limit = 0,
+      } = this.summary;
+      const observeParts = [];
+      if (pending_count > 0) observeParts.push(`观察中 ${pending_count}`);
+      if (suspect_count > 0) observeParts.push(`待复检 ${suspect_count}`);
+      const activeMeta = observeParts.length
+        ? `已验证 ${verified_active} · ${observeParts.join(" · ")} · 冷却 ${limited}`
+        : `冷却/受限 ${limited} · 异常 ${abnormal}`;
+      const quotaMeta = verified_quota !== quota
+        ? `其中已验证额度 ${fmtNumber(verified_quota)}`
+        : (daily_limit > 0 ? "按每日软上限估算剩余" : "可用账号剩余额度合计");
       return [
-        { label: "账号总数", icon: "users-round", value: total, meta: `禁用 ${disabled}` },
-        { label: "可用账号", icon: "circle-check", value: active, meta: `冷却/受限 ${limited} · 异常 ${abnormal}` },
-        { label: "可用总额度", icon: "gauge", value: quota, meta: daily_limit > 0 ? "按每日软上限估算剩余" : "可用账号剩余额度合计" },
+        { label: "账号总数", icon: "users-round", value: total, meta: `禁用 ${disabled} · 异常 ${abnormal}` },
+        { label: "可用账号", icon: "circle-check", value: active, meta: activeMeta },
+        { label: "可用总额度", icon: "gauge", value: quota, meta: quotaMeta },
         { label: "今日生图", icon: "coins", value: today_images, meta: daily_limit > 0 ? `单号软上限 ${daily_limit} 张/日` : "不限张数 · 动态冷却" },
         { label: "进行中", icon: "activity", value: inflight, meta: "正在生成的图片" },
       ];

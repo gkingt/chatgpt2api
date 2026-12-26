@@ -20,6 +20,7 @@ REGISTER_FILE = DATA_DIR / "register.json"
 RUNNING_SAVE_INTERVAL_SECS = 2.0
 MAX_CONSECUTIVE_FAILURES = 10
 AUTO_RESTART_COOLDOWN_SECS = 60.0
+AUTO_REGISTER_MAX_PENDING_ACCOUNTS = 25
 SECRET_MASK = "[REDACTED]"
 _SECRET_KEY_NAMES = {
     "access_token",
@@ -548,6 +549,13 @@ class RegisterService:
                 return
             threshold = self._config["auto_start_register_min_quota"]
             self._config["stats"].update(metrics)
+            pending_count = int(metrics.get("pending_count") or 0)
+            if pending_count >= AUTO_REGISTER_MAX_PENDING_ACCOUNTS:
+                self._append_log(
+                    f"观察区待验证账号已积压 {pending_count} 个（上限 {AUTO_REGISTER_MAX_PENDING_ACCOUNTS}），暂缓自动启动等待网关复检消化",
+                    "yellow",
+                )
+                return
             if metrics["current_quota"] >= threshold:
                 return
             try:
@@ -557,7 +565,7 @@ class RegisterService:
                 self._config["stats"]["last_error"] = str(exc)
                 self._append_log(f"自动启动注册失败: {exc}", "red")
                 return
-            self._append_log(f"自动启动注册：当前剩余额度={metrics['current_quota']}，最低额度={threshold}", "yellow")
+            self._append_log(f"自动启动注册：当前可信剩余额度={metrics['current_quota']}，最低额度={threshold}", "yellow")
 
     def reset(self) -> dict:
         metrics = self._pool_metrics()
@@ -608,10 +616,23 @@ class RegisterService:
         summary = account_service.get_account_summary()
         if any(type(summary.get(key)) is not int or summary[key] < 0 for key in ("quota", "active")):
             raise ValueError("号池汇总缺少有效的额度或正常账号数")
-        return {
-            "current_quota": summary["quota"],
-            "current_available": summary["active"],
+        verified_quota = summary.get("verified_quota")
+        verified_active = summary.get("verified_active")
+        pending_count = summary.get("pending_count")
+        suspect_count = summary.get("suspect_count")
+        use_verified_quota = type(verified_quota) is int and verified_quota >= 0
+        use_verified_active = type(verified_active) is int and verified_active >= 0
+        metrics = {
+            "current_quota": verified_quota if use_verified_quota else summary["quota"],
+            "current_available": verified_active if use_verified_active else summary["active"],
+            "total_quota": summary["quota"],
+            "total_available": summary["active"],
         }
+        if type(pending_count) is int and pending_count >= 0:
+            metrics["pending_count"] = pending_count
+        if type(suspect_count) is int and suspect_count >= 0:
+            metrics["suspect_count"] = suspect_count
+        return metrics
 
     def _target_reached(self, cfg: dict, success: int = 0, *, metrics: dict | None = None, log_result: bool = True) -> bool:
         mode = str(cfg.get("mode") or "total")
@@ -620,12 +641,12 @@ class RegisterService:
         if mode == "quota":
             reached = metrics["current_quota"] >= int(cfg.get("target_quota") or 1)
             if log_result:
-                self._append_log(f"检查号池：当前正常账号={metrics['current_available']}，当前剩余额度={metrics['current_quota']}，目标额度={cfg.get('target_quota')}，{'跳过注册' if reached else '继续注册'}", "yellow")
+                self._append_log(f"检查号池：当前可信正常账号={metrics['current_available']}，当前可信剩余额度={metrics['current_quota']}，观察中={metrics.get('pending_count', 0)}，目标额度={cfg.get('target_quota')}，{'跳过注册' if reached else '继续注册'}", "yellow")
             return reached
         if mode == "available":
             reached = metrics["current_available"] >= int(cfg.get("target_available") or 1)
             if log_result:
-                self._append_log(f"检查号池：当前正常账号={metrics['current_available']}，目标账号={cfg.get('target_available')}，当前剩余额度={metrics['current_quota']}，{'跳过注册' if reached else '继续注册'}", "yellow")
+                self._append_log(f"检查号池：当前可信正常账号={metrics['current_available']}，目标账号={cfg.get('target_available')}，当前可信剩余额度={metrics['current_quota']}，观察中={metrics.get('pending_count', 0)}，{'跳过注册' if reached else '继续注册'}", "yellow")
             return reached
         return success >= int(cfg.get("total") or 1)
 
@@ -692,7 +713,16 @@ class RegisterService:
                     allow_submit = False
                 else:
                     target_reached = self._target_reached(cfg, success, metrics=metrics, log_result=refresh_metrics)
-                    allow_submit = True
+                    pending_count = int(metrics.get("pending_count") or 0)
+                    if mode in {"quota", "available"} and not target_reached and pending_count >= AUTO_REGISTER_MAX_PENDING_ACCOUNTS:
+                        allow_submit = False
+                        if refresh_metrics:
+                            self._append_log(
+                                f"观察区待验证账号已积压 {pending_count} 个（上限 {AUTO_REGISTER_MAX_PENDING_ACCOUNTS}），暂缓提交等待网关复检消化",
+                                "yellow",
+                            )
+                    else:
+                        allow_submit = True
                 while (
                     allow_submit
                     and cfg["enabled"]

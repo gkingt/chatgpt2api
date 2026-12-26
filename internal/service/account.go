@@ -20,11 +20,13 @@ import (
 )
 
 const (
-	codexClientID               = "app_EMoamEEZ73f0CkXaXp7hrann"
-	scheduledProbeLimit         = 3
-	scheduledProbeCooldown      = 30 * time.Minute
-	scheduledProbeRetryCooldown = 5 * time.Minute
-	scheduledProbeMinAge        = 2 * time.Minute
+	codexClientID            = "app_EMoamEEZ73f0CkXaXp7hrann"
+	healthProbeBatchSize     = 8
+	healthProbeConcurrency   = 4
+	healthProbeLeaseSecs     = 5 * 60
+	healthPendingObserveSecs = 3 * 60
+	healthRecheckWindowSecs  = 20 * 60
+	healthRecheckDelaySecs   = 15 * 60
 )
 
 type emailLockEntry struct {
@@ -39,19 +41,39 @@ type AccountService struct {
 	oauthBaseURL   string
 	locksMu        sync.Mutex
 	locks          map[string]*emailLockEntry
-	probeMu        sync.Mutex
-	probeNextAt    map[int64]time.Time
-	probeLastAt    map[int64]time.Time
+	healthWake     chan struct{}
+	planSyncMu     sync.Mutex
+	planSyncCursor int64
 }
 
 func NewAccountService(repo *repository.Repository, proxy *ProxyService) *AccountService {
 	return &AccountService{
-		repo:        repo,
-		proxy:       proxy,
-		locks:       map[string]*emailLockEntry{},
-		probeNextAt: map[int64]time.Time{},
-		probeLastAt: map[int64]time.Time{},
+		repo:       repo,
+		proxy:      proxy,
+		locks:      map[string]*emailLockEntry{},
+		healthWake: make(chan struct{}, 1),
 	}
+}
+
+// HealthWake 返回合并唤醒通道，供独立健康调度器响应业务侧刚发现的失效信号。
+func (s *AccountService) HealthWake() <-chan struct{} {
+	return s.healthWake
+}
+
+// TriggerHealthProbe 以非阻塞合并方式唤醒后台健康巡检，避免每次 401 都并发起风暴。
+func (s *AccountService) TriggerHealthProbe() {
+	if s == nil || s.healthWake == nil {
+		return
+	}
+	select {
+	case s.healthWake <- struct{}{}:
+	default:
+	}
+}
+
+// BootstrapHealthStates 在服务启动时平滑初始化存量账号健康态（幂等）。
+func (s *AccountService) BootstrapHealthStates(ctx context.Context) error {
+	return s.repo.BootstrapAccountHealthStates(ctx, time.Now().UTC())
 }
 
 // WithUpstreamBaseURLs 允许在测试中覆盖 ChatGPT 后端与 OAuth 刷新服务地址。
@@ -488,9 +510,9 @@ func (s *AccountService) RefreshScheduled(ctx context.Context) error {
 		_, _, _ = s.refreshTokenForEmail(ctx, *item.Email, "", true, 0)
 		count++
 	}
-	// 每轮最多同步 1 个标记为 free 的正常号，自动修正升级 Plus 后旧 JWT 遗留的套餐标签（非致命）。
+	// 每轮轮转同步 1 个标记为 free 的正常号，避免一直卡在最早的 free 账号上（非致命）。
 	if len(planSync) > 0 {
-		item := planSync[0]
+		item := s.pickNextPlanSync(planSync)
 		planClient := s.newBackendAPI(item, item.AccessToken)
 		plan, acctID, err := planClient.AccountPlan(ctx)
 		planClient.Close()
@@ -498,109 +520,110 @@ func (s *AccountService) RefreshScheduled(ctx context.Context) error {
 			_, _ = s.repo.RecordAccountHealthCheck(ctx, item.ID, plan, acctID, 0, "")
 		}
 	}
-	s.probeUnverifiedAccounts(ctx, items, now)
+	// 健康巡检由独立调度器统一控制并发上限（4 路），此处仅发合并唤醒信号。
+	s.TriggerHealthProbe()
 	return nil
 }
 
-// probeUnverifiedAccounts 每轮低噪音抽检少量从未成功过的正常账号，
-// 按「从未探测 / 最久未探测」公平轮转并在锁内原子预占名额，
-// 及时清理注册后即被上游吊销（token_revoked）的死号，避免它们虚占额度或造成队列饥饿。
-func (s *AccountService) probeUnverifiedAccounts(ctx context.Context, items []repository.Account, now time.Time) {
-	liveIDs := make(map[int64]struct{}, len(items))
-	type probeCandidate struct {
-		item   repository.Account
-		lastAt time.Time
-	}
-	candidates := make([]probeCandidate, 0)
-
-	s.probeMu.Lock()
-	if s.probeNextAt == nil {
-		s.probeNextAt = map[int64]time.Time{}
-	}
-	if s.probeLastAt == nil {
-		s.probeLastAt = map[int64]time.Time{}
-	}
+func (s *AccountService) pickNextPlanSync(items []repository.Account) repository.Account {
+	s.planSyncMu.Lock()
+	defer s.planSyncMu.Unlock()
 	for _, item := range items {
-		liveIDs[item.ID] = struct{}{}
-		if item.Status != "正常" || item.Email == nil || *item.Email == "" || item.Success > 0 {
-			continue
+		if item.ID > s.planSyncCursor {
+			s.planSyncCursor = item.ID
+			return item
 		}
-		if nextAt, ok := s.probeNextAt[item.ID]; ok && now.Before(nextAt) {
-			continue
+	}
+	s.planSyncCursor = items[0].ID
+	return items[0]
+}
+
+// RunHealthProbeBatch 从数据库持久化队列原子认领一批到期账号（pending 观察期满、
+// suspect 退避到期、verified 二次复检或长冷却到期前复核），以受控并发执行轻量测活。
+func (s *AccountService) RunHealthProbeBatch(ctx context.Context) int {
+	if ctx.Err() != nil {
+		return 0
+	}
+	now := time.Now().UTC()
+	nowUnix := now.Unix()
+	claimed, err := s.repo.ClaimDueHealthCheckAccounts(ctx, nowUnix, nowUnix+healthProbeLeaseSecs, healthProbeBatchSize)
+	if err != nil {
+		log.Printf("认领健康巡检账号失败: %v", err)
+		return 0
+	}
+	if len(claimed) == 0 {
+		return 0
+	}
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, healthProbeConcurrency)
+	for _, item := range claimed {
+		if ctx.Err() != nil {
+			break
 		}
-		if item.Fail == 0 {
-			if created, err := accountTime(item.CreatedAt); err == nil && now.Sub(created) < scheduledProbeMinAge {
-				continue
+		slots <- struct{}{}
+		wg.Add(1)
+		go func(acct repository.Account) {
+			defer wg.Done()
+			defer func() { <-slots }()
+			s.probeSingleAccount(ctx, acct, now)
+		}(item)
+	}
+	wg.Wait()
+	return len(claimed)
+}
+
+func suspectBackoffSecs(failures int) int64 {
+	// 3m -> 6m -> 9m -> 12m -> 15m 封顶
+	step := min(failures+1, 5)
+	return int64(step * 3 * 60)
+}
+
+func cooldownPreExpiryCheckAt(acct repository.Account, nowUnix int64) int64 {
+	var earliest int64
+	for _, until := range []int64{acct.ImageCooldownUntil, acct.UploadCooldownUntil} {
+		if until > nowUnix+120 {
+			candidate := until - 120
+			if earliest == 0 || candidate < earliest {
+				earliest = candidate
 			}
 		}
-		candidates = append(candidates, probeCandidate{
-			item:   item,
-			lastAt: s.probeLastAt[item.ID],
-		})
 	}
-	for id := range s.probeNextAt {
-		if _, ok := liveIDs[id]; !ok {
-			delete(s.probeNextAt, id)
-		}
-	}
-	for id := range s.probeLastAt {
-		if _, ok := liveIDs[id]; !ok {
-			delete(s.probeLastAt, id)
-		}
-	}
+	return earliest
+}
 
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].lastAt.IsZero() != candidates[j].lastAt.IsZero() {
-			return candidates[i].lastAt.IsZero()
+func (s *AccountService) markAccountProbeVerified(ctx context.Context, acct repository.Account, activeToken string, now time.Time) {
+	nowUnix := now.Unix()
+	nextCheck := cooldownPreExpiryCheckAt(acct, nowUnix)
+	// 当前凭据首次转正（含 pending 经 suspect 退避后恢复）时，安排 15 分钟后再做一次滞后复检（保留更早的冷却前复核）。
+	if acct.LastVerifiedAt == 0 {
+		recheck := nowUnix + healthRecheckDelaySecs
+		if nextCheck == 0 || recheck < nextCheck {
+			nextCheck = recheck
 		}
-		if !candidates[i].lastAt.Equal(candidates[j].lastAt) {
-			return candidates[i].lastAt.Before(candidates[j].lastAt)
-		}
-		if (candidates[i].item.Fail > 0) != (candidates[j].item.Fail > 0) {
-			return candidates[i].item.Fail > 0
-		}
-		ti, errI := accountTime(candidates[i].item.CreatedAt)
-		tj, errJ := accountTime(candidates[j].item.CreatedAt)
-		if errI == nil && errJ == nil && !ti.Equal(tj) {
-			return ti.Before(tj)
-		}
-		return candidates[i].item.ID < candidates[j].item.ID
-	})
-
-	limit := min(scheduledProbeLimit, len(candidates))
-	selected := make([]repository.Account, 0, limit)
-	for _, candidate := range candidates[:limit] {
-		// 锁内原子预占名额并设置短退避，既防止并发重复探测，又防止瞬时网络故障号阻塞后续队列。
-		s.probeLastAt[candidate.item.ID] = now
-		s.probeNextAt[candidate.item.ID] = now.Add(scheduledProbeRetryCooldown)
-		selected = append(selected, candidate.item)
 	}
-	s.probeMu.Unlock()
-
-	for _, item := range selected {
-		if ctx.Err() != nil {
-			return
-		}
-		s.probeSingleAccount(ctx, item, now)
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, err := s.repo.RecordAccountHealthVerified(persistCtx, acct.ID, activeToken, nowUnix, nextCheck); err != nil {
+		log.Printf("更新账号健康状态(verified)失败 (id=%d): %v", acct.ID, err)
 	}
 }
 
-func (s *AccountService) markProbeHealthy(id int64, now time.Time) {
-	s.probeMu.Lock()
-	if s.probeNextAt == nil {
-		s.probeNextAt = map[int64]time.Time{}
+func (s *AccountService) markAccountProbeSuspect(ctx context.Context, acct repository.Account, activeToken string, now time.Time, errMsg string) {
+	nextCheck := now.Unix() + suspectBackoffSecs(acct.HealthFailures)
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, err := s.repo.RecordAccountHealthSuspect(persistCtx, acct.ID, activeToken, nextCheck, truncateRunes(errMsg, 300)); err != nil {
+		log.Printf("更新账号健康状态(suspect)失败 (id=%d): %v", acct.ID, err)
 	}
-	if s.probeLastAt == nil {
-		s.probeLastAt = map[int64]time.Time{}
-	}
-	s.probeLastAt[id] = now
-	s.probeNextAt[id] = now.Add(scheduledProbeCooldown)
-	s.probeMu.Unlock()
 }
 
 func (s *AccountService) probeSingleAccount(ctx context.Context, item repository.Account, now time.Time) {
 	current, err := s.repo.AccountByID(ctx, item.ID)
-	if err != nil || current.Status != "正常" || current.Email == nil || *current.Email == "" || current.Success > 0 {
+	if err != nil || current.Status != "正常" || current.Email == nil || *current.Email == "" {
+		return
+	}
+	// 若认领与执行之间同邮箱重新导入了新 token，放弃本次旧巡检，让新 token 完整走完观察期。
+	if item.AccessToken != "" && current.AccessToken != item.AccessToken {
 		return
 	}
 	email := *current.Email
@@ -613,10 +636,15 @@ func (s *AccountService) probeSingleAccount(ctx context.Context, item repository
 	}
 	err = check(current, active)
 	if err == nil {
-		s.markProbeHealthy(current.ID, now)
+		s.markAccountProbeVerified(ctx, current, active, now)
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	if !invalidTokenError(err) {
+		// 代理/网络/5xx 瞬时异常：转 suspect 并退避复检，绝不误删或标异常。
+		s.markAccountProbeSuspect(ctx, current, active, now, err.Error())
 		return
 	}
 	refreshed, authFailed, refreshErr := s.refreshTokenForEmail(ctx, email, active, true, 0)
@@ -628,14 +656,21 @@ func (s *AccountService) probeSingleAccount(ctx context.Context, item repository
 		active = refreshed
 		err = check(updated, active)
 		if err == nil {
-			s.markProbeHealthy(current.ID, now)
+			s.markAccountProbeVerified(ctx, updated, active, now)
+			return
+		}
+		if ctx.Err() != nil {
 			return
 		}
 		if !invalidTokenError(err) {
+			s.markAccountProbeSuspect(ctx, updated, active, now, err.Error())
 			return
 		}
 	} else if !authFailed {
-		// 刷新遇瞬时网络/代理错误，绝不误删或标异常。
+		// 刷新遇瞬时网络/代理错误，转 suspect 退避，绝不误删或标异常。
+		if ctx.Err() == nil {
+			s.markAccountProbeSuspect(ctx, current, active, now, err.Error())
+		}
 		return
 	}
 	s.MarkInvalidIfTokenMatches(ctx, current.ID, active, err.Error())
@@ -804,7 +839,19 @@ func (s *AccountService) remoteInfo(ctx context.Context, token string) (reposito
 
 	// 同步真实订阅类型（非致命，失败不影响本次健康检查通过）
 	planType, accountID, _ := client.AccountPlan(ctx)
-	return s.repo.RecordAccountHealthCheck(ctx, item.ID, planType, accountID, remaining, resetAfter)
+	updated, err := s.repo.RecordAccountHealthCheck(ctx, item.ID, planType, accountID, remaining, resetAfter)
+	if err == nil {
+		// 依据当前凭据的观察截止时间决定是否转正：仍在 3 分钟观察期内的 pending 新凭据保留观察期（含同邮箱换新 token）。
+		now := time.Now().UTC()
+		inObservation := updated.HealthState == repository.AccountHealthPending && updated.NextCheckAt > now.Unix()
+		if !inObservation {
+			s.markAccountProbeVerified(ctx, updated, active, now)
+			if refreshedAcct, getErr := s.repo.AccountByID(ctx, updated.ID); getErr == nil {
+				updated = refreshedAcct
+			}
+		}
+	}
+	return updated, err
 }
 
 func (s *AccountService) newBackendAPI(item repository.Account, token string) *chatgpt.OpenAIBackendAPI {
@@ -934,22 +981,27 @@ func (s *AccountService) RemoveInvalid(ctx context.Context, token string) {
 }
 
 // MarkInvalidIfTokenMatches 仅当数据库中该账号仍持有失效的 failedToken 时原子执行删除/标异常，
-// 使用独立短超时 Context 避免批次取消打断已确认的死号持久化，并记录数据库异常。
-func (s *AccountService) MarkInvalidIfTokenMatches(ctx context.Context, id int64, failedToken string, reason string) {
+// 使用独立短超时 Context 避免批次取消打断已确认的死号持久化，并返回是否确实完成了清理。
+func (s *AccountService) MarkInvalidIfTokenMatches(ctx context.Context, id int64, failedToken string, reason string) bool {
 	if failedToken == "" {
-		return
+		return false
 	}
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if s.proxy.config.Account.AutoRemoveInvalid {
-		if _, err := s.repo.DeleteAccountIfTokenMatches(persistCtx, id, failedToken); err != nil {
+		deleted, err := s.repo.DeleteAccountIfTokenMatches(persistCtx, id, failedToken)
+		if err != nil {
 			log.Printf("自动删除失效账号失败 (id=%d): %v", id, err)
+			return false
 		}
-		return
+		return deleted
 	}
-	if _, err := s.repo.MarkAccountAbnormalIfTokenMatches(persistCtx, id, failedToken, reason); err != nil {
+	marked, err := s.repo.MarkAccountAbnormalIfTokenMatches(persistCtx, id, failedToken, reason)
+	if err != nil {
 		log.Printf("标记异常账号失败 (id=%d): %v", id, err)
+		return false
 	}
+	return marked
 }
 
 func invalidTokenError(err error) bool {

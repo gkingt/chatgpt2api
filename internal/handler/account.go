@@ -294,6 +294,9 @@ func toAccountResponse(item repository.Account, dailyLimit int, now time.Time) A
 		DailyImageCount:     todayCount,
 		DailyImageDate:      todayDate,
 		DailyImageLimit:     dailyLimit,
+		HealthState:         item.NormalizedHealthState(),
+		LastVerifiedAt:      unixToRFC3339Ptr(item.LastVerifiedAt, 0),
+		NextCheckAt:         unixToRFC3339Ptr(item.NextCheckAt, 0),
 	}
 }
 
@@ -344,6 +347,9 @@ type AccountResponse struct {
 	DailyImageCount     int     `json:"daily_image_count"`
 	DailyImageDate      string  `json:"daily_image_date"`
 	DailyImageLimit     int     `json:"daily_image_limit"`
+	HealthState         string  `json:"health_state"`
+	LastVerifiedAt      *string `json:"last_verified_at"`
+	NextCheckAt         *string `json:"next_check_at"`
 }
 
 // DeleteAccountsRequest contains the access tokens of accounts to remove.

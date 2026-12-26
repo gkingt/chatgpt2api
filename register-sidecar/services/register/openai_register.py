@@ -1416,10 +1416,19 @@ def worker(index: int) -> dict:
         result = registrar.register(index)
         cost = time.time() - start
         access_token = str(result["access_token"])
-        account_service.add_account_items([{**result, "source_type": "web", "proxy": config["proxy"]}])
-        refresh_result = refresh_registered_account_quota(access_token, index)
-        if refresh_result.get("errors"):
-            step(index, f"账号已保存，刷新额度暂未成功，稍后可重试: {refresh_result['errors']}", "yellow")
+        add_result = account_service.add_account_items([{**result, "source_type": "web", "proxy": config["proxy"]}]) or {}
+        if int(add_result.get("dead_lettered") or 0) > 0:
+            raise RuntimeError(f"网关拒绝入库: {add_result.get('errors')}")
+        saved_count = int(add_result.get("added") or 0) + int(add_result.get("skipped") or 0)
+        queued_count = int(add_result.get("queued") or 0)
+        if saved_count <= 0 and queued_count <= 0:
+            raise RuntimeError(f"账号入库失败: {add_result.get('errors') or '网关未确认保存'}")
+        if queued_count > 0:
+            step(index, f"网关暂不可达，已写入待补推队列: {add_result.get('errors')}", "yellow")
+        else:
+            refresh_result = refresh_registered_account_quota(access_token, index)
+            if refresh_result.get("errors"):
+                step(index, f"账号已保存，刷新额度暂未成功，稍后可重试: {refresh_result['errors']}", "yellow")
         with stats_lock:
             stats["done"] += 1
             stats["success"] += 1

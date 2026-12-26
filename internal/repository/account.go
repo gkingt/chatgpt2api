@@ -8,6 +8,12 @@ import (
 	"gorm.io/gorm"
 )
 
+const (
+	AccountHealthPending  = "pending"
+	AccountHealthVerified = "verified"
+	AccountHealthSuspect  = "suspect"
+)
+
 type Account struct {
 	ID                   int64   `gorm:"primaryKey"`
 	AccessToken          string  `gorm:"type:text;not null"`
@@ -38,9 +44,25 @@ type Account struct {
 	UploadCooldownStreak int     `gorm:"not null;default:0"`
 	DailyImageDate       string  `gorm:"size:16;not null;default:''"` // Asia/Shanghai YYYY-MM-DD
 	DailyImageCount      int     `gorm:"not null;default:0"`
+	HealthState          string  `gorm:"size:16;not null;default:'pending';index"`
+	LastVerifiedAt       int64   `gorm:"not null;default:0"`
+	NextCheckAt          int64   `gorm:"not null;default:0;index"`
+	HealthFailures       int     `gorm:"not null;default:0"`
 }
 
 func (Account) TableName() string { return "accounts" }
+
+func (a Account) NormalizedHealthState() string {
+	switch a.HealthState {
+	case AccountHealthVerified, AccountHealthPending, AccountHealthSuspect:
+		return a.HealthState
+	default:
+		if a.Success > 0 {
+			return AccountHealthVerified
+		}
+		return AccountHealthPending
+	}
+}
 
 // EffectiveStatus 计算账号当前对外的运行态展示（持久状态仅保留 正常/异常/禁用）。
 func (a Account) EffectiveStatus(dailyLimit int, now time.Time) (string, string) {
@@ -219,6 +241,7 @@ func (r *Repository) AccountByID(ctx context.Context, id int64) (Account, error)
 
 func (r *Repository) SaveAccounts(ctx context.Context, items []Account) (int, int, error) {
 	added, updated := 0, 0
+	nowUnix := time.Now().UTC().Unix()
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, item := range items {
 			if item.Status == "" || item.Status == "限流" {
@@ -227,13 +250,44 @@ func (r *Repository) SaveAccounts(ctx context.Context, items []Account) (int, in
 			var current Account
 			err := tx.Where("email = ?", item.Email).First(&current).Error
 			if err == nil {
-				// Re-importing credentials updates tokens/metadata without wiping active cooldowns or usage counters.
-				if err := tx.Model(&current).Select("access_token", "refresh_token", "id_token", "user_id", "account_id", "type", "is_codex", "proxy", "last_refresh_at", "last_error").Updates(&item).Error; err != nil {
+				fields := []string{"access_token", "refresh_token", "id_token", "user_id", "account_id", "type", "is_codex", "proxy", "last_refresh_at", "last_error"}
+				// 同邮箱重新导入了不同的 access_token 时重置健康态，避免旧成功计数掩盖新凭据风险。
+				if item.AccessToken != current.AccessToken {
+					item.HealthState = AccountHealthPending
+					item.LastVerifiedAt = 0
+					if item.NextCheckAt <= 0 {
+						item.NextCheckAt = nowUnix + 180
+					}
+					item.HealthFailures = 0
+					fields = append(fields, "health_state", "last_verified_at", "next_check_at", "health_failures")
+				}
+				if err := tx.Model(&current).Select(fields).Updates(&item).Error; err != nil {
 					return err
 				}
 				updated++
 				continue
 			} else if errors.Is(err, gorm.ErrRecordNotFound) {
+				if item.HealthState == "" {
+					if item.Success > 0 {
+						item.HealthState = AccountHealthVerified
+						if item.LastVerifiedAt == 0 {
+							item.LastVerifiedAt = nowUnix
+						}
+					} else {
+						item.HealthState = AccountHealthPending
+						if item.NextCheckAt == 0 {
+							nextAt := nowUnix + 180
+							if item.CreatedAt != "" {
+								if created, parseErr := time.Parse(time.RFC3339, item.CreatedAt); parseErr == nil && nowUnix-created.Unix() >= 180 {
+									nextAt = nowUnix
+								} else if created, parseErr := time.Parse("2006-01-02 15:04:05", item.CreatedAt); parseErr == nil && nowUnix-created.Unix() >= 180 {
+									nextAt = nowUnix
+								}
+							}
+							item.NextCheckAt = nextAt
+						}
+					}
+				}
 				added++
 			} else {
 				return err
@@ -391,6 +445,105 @@ func (r *Repository) ClearAccountCooldown(ctx context.Context, email string) (Ac
 	return r.AccountByEmail(ctx, email)
 }
 
+// BootstrapAccountHealthStates 为升级前的存量账号平滑初始化健康状态（幂等）：
+// - 已有成功记录（success > 0）的存量号直接标为 verified，避免重启后老号被降权；
+// - 零成功存量号保持 pending 且 next_check_at 立即到期，交由后台独立健康巡检消化。
+func (r *Repository) BootstrapAccountHealthStates(ctx context.Context, now time.Time) error {
+	nowUnix := now.UTC().Unix()
+	if err := r.db.WithContext(ctx).Model(&Account{}).
+		Where("(health_state = '' OR (health_state = ? AND last_verified_at = 0 AND next_check_at = 0)) AND success > 0", AccountHealthPending).
+		Updates(map[string]any{
+			"health_state":     AccountHealthVerified,
+			"last_verified_at": nowUnix,
+			"health_failures":  0,
+		}).Error; err != nil {
+		return err
+	}
+	return r.db.WithContext(ctx).Model(&Account{}).
+		Where("health_state = '' AND success = 0").
+		Updates(map[string]any{
+			"health_state": AccountHealthPending,
+		}).Error
+}
+
+// ClaimDueHealthCheckAccounts 原子认领到期需要健康检查的正常账号：
+// 通过条件 UPDATE 将 next_check_at 推进至 leaseUntil，防止并发或多实例重复探测同一账号。
+func (r *Repository) ClaimDueHealthCheckAccounts(ctx context.Context, nowUnix int64, leaseUntil int64, limit int) ([]Account, error) {
+	if limit < 1 {
+		limit = 8
+	}
+	var candidates []struct {
+		ID          int64
+		NextCheckAt int64
+	}
+	err := r.db.WithContext(ctx).Model(&Account{}).
+		Select("id", "next_check_at").
+		Where(
+			"status = ? AND email IS NOT NULL AND email <> '' AND ((health_state IN ? AND next_check_at <= ?) OR (health_state = ? AND next_check_at > 0 AND next_check_at <= ?))",
+			"正常",
+			[]string{AccountHealthPending, AccountHealthSuspect},
+			nowUnix,
+			AccountHealthVerified,
+			nowUnix,
+		).
+		Order("CASE health_state WHEN 'pending' THEN 0 WHEN 'suspect' THEN 1 ELSE 2 END ASC, next_check_at ASC, id ASC").
+		Limit(limit * 3).
+		Find(&candidates).Error
+	if err != nil {
+		return nil, err
+	}
+	claimed := make([]Account, 0, min(limit, len(candidates)))
+	for _, c := range candidates {
+		if len(claimed) >= limit {
+			break
+		}
+		res := r.db.WithContext(ctx).Model(&Account{}).
+			Where("id = ? AND status = ? AND next_check_at = ?", c.ID, "正常", c.NextCheckAt).
+			Update("next_check_at", leaseUntil)
+		if res.Error != nil {
+			return claimed, res.Error
+		}
+		if res.RowsAffected == 0 {
+			continue
+		}
+		item, err := r.AccountByID(ctx, c.ID)
+		if err != nil {
+			continue
+		}
+		claimed = append(claimed, item)
+	}
+	return claimed, nil
+}
+
+// RecordAccountHealthVerified 仅当数据库仍持有 checkedToken 时原子标记为 verified，防止旧巡检覆盖新凭据。
+func (r *Repository) RecordAccountHealthVerified(ctx context.Context, id int64, checkedToken string, nowUnix int64, nextCheckAt int64) (bool, error) {
+	res := r.db.WithContext(ctx).Model(&Account{}).
+		Where("id = ? AND access_token = ? AND status = ?", id, checkedToken, "正常").
+		Updates(map[string]any{
+			"health_state":     AccountHealthVerified,
+			"last_verified_at": nowUnix,
+			"next_check_at":    nextCheckAt,
+			"health_failures":  0,
+		})
+	return res.RowsAffected > 0, res.Error
+}
+
+// RecordAccountHealthSuspect 仅当数据库仍持有 checkedToken 时标记为 suspect 并退避复检（绝不标异常或删号）。
+func (r *Repository) RecordAccountHealthSuspect(ctx context.Context, id int64, checkedToken string, nextCheckAt int64, lastError string) (bool, error) {
+	values := map[string]any{
+		"health_state":    AccountHealthSuspect,
+		"next_check_at":   nextCheckAt,
+		"health_failures": gorm.Expr("health_failures + 1"),
+	}
+	if lastError != "" {
+		values["last_error"] = lastError
+	}
+	res := r.db.WithContext(ctx).Model(&Account{}).
+		Where("id = ? AND access_token = ? AND status = ?", id, checkedToken, "正常").
+		Updates(values)
+	return res.RowsAffected > 0, res.Error
+}
+
 func (r *Repository) AccountSummary(ctx context.Context) (map[string]int64, error) {
 	return r.AccountSummaryWithLimit(ctx, 0, time.Now().UTC())
 }
@@ -401,15 +554,19 @@ func (r *Repository) AccountSummaryWithLimit(ctx context.Context, dailyLimit int
 		return nil, err
 	}
 	result := map[string]int64{
-		"total":        int64(len(items)),
-		"active":       0,
-		"limited":      0,
-		"abnormal":     0,
-		"disabled":     0,
-		"quota":        0,
-		"inflight":     0,
-		"today_images": 0,
-		"daily_limit":  int64(dailyLimit),
+		"total":           int64(len(items)),
+		"active":          0,
+		"limited":         0,
+		"abnormal":        0,
+		"disabled":        0,
+		"quota":           0,
+		"verified_active": 0,
+		"verified_quota":  0,
+		"pending_count":   0,
+		"suspect_count":   0,
+		"inflight":        0,
+		"today_images":    0,
+		"daily_limit":     int64(dailyLimit),
 	}
 	for _, a := range items {
 		result["inflight"] += int64(a.ImageInflight)
@@ -417,15 +574,25 @@ func (r *Repository) AccountSummaryWithLimit(ctx context.Context, dailyLimit int
 		result["today_images"] += int64(todayCount)
 		switch a.Status {
 		case "正常":
+			health := a.NormalizedHealthState()
+			if health == AccountHealthPending {
+				result["pending_count"]++
+			} else if health == AccountHealthSuspect {
+				result["suspect_count"]++
+			}
 			_, kind := a.EffectiveStatus(dailyLimit, now)
 			if kind != "" {
 				result["limited"]++
 			} else {
 				result["active"]++
+				avail := int64(max(0, a.Remaining))
 				if dailyLimit > 0 {
-					result["quota"] += int64(max(0, dailyLimit-todayCount))
-				} else {
-					result["quota"] += int64(max(0, a.Remaining))
+					avail = int64(max(0, dailyLimit-todayCount))
+				}
+				result["quota"] += avail
+				if health == AccountHealthVerified {
+					result["verified_active"]++
+					result["verified_quota"] += avail
 				}
 			}
 		case "限流":
