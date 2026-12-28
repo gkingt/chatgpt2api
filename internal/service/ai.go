@@ -48,10 +48,18 @@ type AIService struct {
 	cache      map[string]cachedProtocol
 	inflightMu sync.Mutex
 	inflight   map[string]*sharedProtocolCall
-	baseCtx    context.Context
-	baseCancel context.CancelFunc
-	inflightWg sync.WaitGroup
+	baseCtx      context.Context
+	baseCancel   context.CancelFunc
+	inflightWg   sync.WaitGroup
+	batchLeaseMu sync.Mutex
+	batchLocks   map[string]*batchLeaseEntry
 }
+type batchLeaseEntry struct {
+	sem  chan struct{}
+	refs int
+}
+
+var noImageTextStableWindow = 10 * time.Second
 type cachedProtocol struct {
 	Value     json.RawMessage
 	ExpiresAt time.Time
@@ -65,6 +73,7 @@ type ImageRequest struct {
 	Quality        string
 	ResponseFormat string
 	BaseURL        string
+	BatchID        string
 	Stream         bool
 	HistoryID      *int64
 	TurnID         *int64
@@ -396,9 +405,63 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	return s.generateImageWithSettings(ctx, request, callLog, index, excludedIDs, s.config.GenerationSnapshot())
 }
 
+func (s *AIService) lockBatchLease(ctx context.Context, batchKey string) (func(), error) {
+	if batchKey == "" {
+		return func() {}, nil
+	}
+	s.batchLeaseMu.Lock()
+	if s.batchLocks == nil {
+		s.batchLocks = map[string]*batchLeaseEntry{}
+	}
+	entry, ok := s.batchLocks[batchKey]
+	if !ok {
+		entry = &batchLeaseEntry{sem: make(chan struct{}, 1)}
+		s.batchLocks[batchKey] = entry
+	}
+	entry.refs++
+	s.batchLeaseMu.Unlock()
+
+	releaseRef := func() {
+		s.batchLeaseMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.batchLocks[batchKey] == entry {
+			delete(s.batchLocks, batchKey)
+		}
+		s.batchLeaseMu.Unlock()
+	}
+
+	select {
+	case entry.sem <- struct{}{}:
+		if ctx.Err() != nil {
+			<-entry.sem
+			releaseRef()
+			return nil, ctx.Err()
+		}
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-entry.sem
+				releaseRef()
+			})
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+}
+
 func (s *AIService) generateImageWithSettings(ctx context.Context, request ImageRequest, callLog *CallLog, index int, excludedIDs []int64, settings config.GenerationSettings) (ImageResult, int64, bool, bool, error) {
 	needUpload := len(request.Images) > 0
+	batchKey := ""
+	if request.BatchID != "" {
+		batchKey = callLog.identity.ID + ":" + request.BatchID
+	}
+	unlockBatch, lockErr := s.lockBatchLease(ctx, batchKey)
+	if lockErr != nil {
+		return ImageResult{}, 0, false, false, newImageError(lockErr)
+	}
 	lease, err := s.accounts.AcquireImageLease(ctx, callLog.identity.Routes, callLog.identity.Plans, needUpload, excludedIDs)
+	unlockBatch()
 	if err != nil {
 		imageErr := newImageError(err)
 		if imageErr.Code == "no_authorized_image_account" {
@@ -523,10 +586,17 @@ func (s *AIService) generateImageWithSettings(ctx context.Context, request Image
 		}()
 		callLog.Add("请求上游对话", map[string]any{"position": index, "model": settings.DefaultModel})
 		policyText := strings.Builder{}
+		onConvCreated := func(cid string) error {
+			if cid != "" {
+				callLog.Update(map[string]any{"conversation_id": cid})
+				callLog.Add("已建立上游会话", map[string]any{"position": index, "conversation_id": cid})
+			}
+			return nil
+		}
 		conversationID, err = client.StartConversation(ctx, []map[string]any{buildMessage()}, settings.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
 			policyText.WriteString(value)
 			return nil
-		})
+		}, onConvCreated)
 		if err != nil && conversationID == "" && invalidTokenError(err) {
 			refreshed, authFailed, refreshErr := s.accounts.RefreshTokenAfter401(ctx, lease)
 			if refreshErr == nil && refreshed != "" && refreshed != activeToken {
@@ -538,7 +608,7 @@ func (s *AIService) generateImageWithSettings(ctx context.Context, request Image
 				conversationID, err = client.StartConversation(ctx, []map[string]any{buildMessage()}, settings.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
 					policyText.WriteString(value)
 					return nil
-				})
+				}, onConvCreated)
 			} else if authFailed {
 				eliminated := s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
 				if eliminated {
@@ -553,6 +623,19 @@ func (s *AIService) generateImageWithSettings(ctx context.Context, request Image
 				imageErr := newImageError(err)
 				imageErr.AccountEmail = email
 				return ImageResult{}, lease.AccountID, false, conversationID == "", imageErr
+			}
+		}
+		// 若 SSE 读流超时前已经拿到 conversationID 且父级预算仍充足，直接转入同会话轮询恢复，避免丢弃已启动的生图任务。
+		recoveredFromSSETimeout := false
+		if err != nil && conversationID != "" && ctx.Err() == nil && isTimeoutLikeError(err) {
+			canRecoverPoll := true
+			if parentDeadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Until(parentDeadline) <= 20*time.Second {
+				canRecoverPoll = false
+			}
+			if canRecoverPoll {
+				recoveredFromSSETimeout = true
+				callLog.Add("上游流式对话超时，转为轮询同一会话恢复", map[string]any{"position": index, "conversation_id": conversationID, "error": err.Error()})
+				err = nil
 			}
 		}
 		if err != nil {
@@ -585,7 +668,7 @@ func (s *AIService) generateImageWithSettings(ctx context.Context, request Image
 				}
 				return ImageResult{}, lease.AccountID, decision.OutcomeKind != 0, decision.Retryable, imageErr
 			}
-			imageErr := newImageError(err)
+			imageErr := newTimeoutAwareImageError(err, ctx)
 			imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
 			return ImageResult{}, lease.AccountID, false, conversationID == "" && imageRetryable(imageErr), imageErr
 		}
@@ -657,53 +740,166 @@ func (s *AIService) generateImageWithSettings(ctx context.Context, request Image
 				callLog.Add("开始轮询上游图片", map[string]any{"conversation_id": conversationID, "position": index})
 				pollTimeout := time.Duration(settings.Image.PollTimeoutSeconds) * time.Second
 				if pollTimeout <= 0 {
-					pollTimeout = 300 * time.Second
+					pollTimeout = 230 * time.Second
 				}
 				initialWait := time.Duration(settings.Image.PollInitialWaitSeconds * float64(time.Second))
 				if initialWait < 0 {
 					initialWait = 0
 				}
 				pollDeadline := time.Now().Add(initialWait + pollTimeout)
-				pollCtx, cancelPoll := context.WithDeadline(ctx, pollDeadline)
-				inspectAsync := func(state chatgpt.PollConversationState) error {
-					if state.ToolInProgress || state.AssistantText == "" {
-						return nil
+				// 全链路预算收口：直接对齐 parentDeadline - downloadReserve，避免轮询侵占下载预留或突破上游 300s 读超时。
+				budgetExhausted := false
+				if parentDeadline, hasDeadline := ctx.Deadline(); hasDeadline {
+					downloadReserve := 15 * time.Second
+					if pollTimeout <= 30*time.Second {
+						downloadReserve = 0
 					}
-					decision := ClassifyAssistantNoImageText(state.AssistantText, time.Now().UTC())
-					if decision.Kind == AssistantTextUnknown {
-						return nil
+					effectiveDeadline := parentDeadline.Add(-downloadReserve)
+					remaining := time.Until(effectiveDeadline)
+					if remaining <= 0 {
+						budgetExhausted = true
+					} else if effectiveDeadline.Before(pollDeadline) {
+						pollDeadline = effectiveDeadline
+						if initialWait >= remaining {
+							initialWait = 0
+							pollTimeout = remaining
+						} else {
+							pollTimeout = remaining - initialWait
+						}
 					}
-					return &pollAssistantStopError{text: state.AssistantText, decision: decision}
 				}
 				var lastPollState chatgpt.PollConversationState
 				var pollCount int
-				ids, lastPollState, pollCount, err = client.PollImagesWithInspect(pollCtx, conversationID, initialWait, pollTimeout, inspectAsync)
-				if switched, retryable, recErr := recoverPostConv401(pollCtx, "轮询上游图片", func() error {
-					remainingBudget := time.Until(pollDeadline)
-					if remainingBudget <= 0 {
-						ids, err = nil, chatgpt.ErrImagePollTimeout
+				earlyStopBlockedBy := ""
+				stableTextPolls := 0
+				if budgetExhausted {
+					err = chatgpt.ErrImagePollTimeout
+				} else {
+					pollCtx, cancelPoll := context.WithDeadline(ctx, pollDeadline)
+					earlyStopEnabled := settings.Image.EarlyStopNoImageText == nil || *settings.Image.EarlyStopNoImageText
+					stableWindow := noImageTextStableWindow
+					lastObservedText := ""
+					lastObservedMsgCount := 0
+					var firstObservedAt time.Time
+					inspectAsync := func(state chatgpt.PollConversationState) error {
+						if state.ToolInProgress {
+							earlyStopBlockedBy = "tool_in_progress"
+							stableTextPolls = 0
+							lastObservedText = ""
+							lastObservedMsgCount = 0
+							return nil
+						}
+						if state.AssistantText == "" {
+							earlyStopBlockedBy = "empty_text"
+							stableTextPolls = 0
+							lastObservedText = ""
+							lastObservedMsgCount = 0
+							return nil
+						}
+						decision := ClassifyAssistantNoImageText(state.AssistantText, time.Now().UTC())
+						if decision.Kind != AssistantTextUnknown {
+							return &pollAssistantStopError{text: state.AssistantText, decision: decision}
+						}
+						// 排除“正在为您绘制/请稍候”类进度提示，且要求会话存在明确的 finished 终态，防止误杀异步生图。
+						if !earlyStopEnabled {
+							earlyStopBlockedBy = "disabled"
+							return nil
+						}
+						if len(state.ImageIDs) > 0 {
+							return nil
+						}
+						if IsGeneratingProgressText(state.AssistantText) {
+							earlyStopBlockedBy = "progress_text"
+							stableTextPolls = 0
+							lastObservedText = ""
+							lastObservedMsgCount = 0
+							return nil
+						}
+						if !strings.HasPrefix(state.LastStatus, "finished") {
+							earlyStopBlockedBy = "non_finished_status"
+							stableTextPolls = 0
+							lastObservedText = ""
+							lastObservedMsgCount = 0
+							return nil
+						}
+						if state.AssistantText == lastObservedText && state.MessageCount == lastObservedMsgCount {
+							stableTextPolls++
+						} else {
+							stableTextPolls = 1
+							lastObservedText = state.AssistantText
+							lastObservedMsgCount = state.MessageCount
+							firstObservedAt = time.Now()
+						}
+						if stableTextPolls >= 3 && (stableWindow <= 0 || time.Since(firstObservedAt) >= stableWindow) {
+							earlyStopBlockedBy = ""
+							return &pollNoImageTextError{text: state.AssistantText}
+						}
+						earlyStopBlockedBy = "waiting_stability"
+						return nil
+					}
+					ids, lastPollState, pollCount, err = client.PollImagesWithInspect(pollCtx, conversationID, initialWait, pollTimeout, inspectAsync)
+					if switched, retryable, recErr := recoverPostConv401(pollCtx, "轮询上游图片", func() error {
+						effectiveDeadline, ok := pollCtx.Deadline()
+						if !ok {
+							effectiveDeadline = pollDeadline
+						}
+						remainingBudget := time.Until(effectiveDeadline)
+						if remainingBudget <= 0 {
+							ids, err = nil, chatgpt.ErrImagePollTimeout
+							return err
+						}
+						var retryState chatgpt.PollConversationState
+						var retryCount int
+						ids, retryState, retryCount, err = client.PollImagesWithInspect(pollCtx, conversationID, 0, remainingBudget, inspectAsync)
+						pollCount += retryCount
+						if retryState.MessageCount > 0 || retryState.LastRole != "" {
+							lastPollState = retryState
+						}
 						return err
+					}); recErr != nil && (switched || retryable) {
+						cancelPoll()
+						if pollCount > 0 {
+							callLog.Add("轮询中断诊断摘要", map[string]any{
+								"position":              index,
+								"conversation_id":       conversationID,
+								"poll_count":            pollCount,
+								"message_count":         lastPollState.MessageCount,
+								"last_role":             lastPollState.LastRole,
+								"last_status":           lastPollState.LastStatus,
+								"last_tool_name":        lastPollState.LastToolName,
+								"last_recipient":        lastPollState.LastRecipient,
+								"tool_in_progress":      lastPollState.ToolInProgress,
+								"has_image_pointer":     lastPollState.HasImagePtr,
+								"early_stop_blocked_by": earlyStopBlockedBy,
+								"stable_polls":          stableTextPolls,
+								"interrupt_error":       recErr.Error(),
+							})
+						}
+						imageErr := newTimeoutAwareImageError(recErr, ctx)
+						imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
+						return ImageResult{}, lease.AccountID, switched, retryable, imageErr
 					}
-					var retryState chatgpt.PollConversationState
-					var retryCount int
-					ids, retryState, retryCount, err = client.PollImagesWithInspect(pollCtx, conversationID, 0, remainingBudget, inspectAsync)
-					pollCount += retryCount
-					if retryState.MessageCount > 0 || retryState.LastRole != "" {
-						lastPollState = retryState
-					}
-					return err
-				}); recErr != nil && (switched || retryable) {
 					cancelPoll()
-					imageErr := newImageError(recErr)
-					imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
-					return ImageResult{}, lease.AccountID, switched, retryable, imageErr
 				}
-				cancelPoll()
 				var stopErr *pollAssistantStopError
 				if errors.As(err, &stopErr) {
 					callLog.Add("轮询识别到上游异步终止文案", map[string]any{"position": index, "conversation_id": conversationID, "poll_count": pollCount})
 					switched, retryable, imageErr := applyAssistantNoImageDecision(stopErr.text, stopErr.decision, conversationID, email, &outcome)
 					return ImageResult{}, lease.AccountID, switched, retryable, imageErr
+				}
+				var noImageErr *pollNoImageTextError
+				if errors.As(err, &noImageErr) {
+					outcome = repository.ImageOutcome{Kind: repository.ImageOutcomeReleaseOnly}
+					callLog.Add("轮询确认上游仅返回纯文本，提前结束轮询", map[string]any{"position": index, "conversation_id": conversationID, "poll_count": pollCount})
+					imageErr := &ImageError{
+						Err:            errors.New(noImageErr.text),
+						Status:         http.StatusUnprocessableEntity,
+						Type:           "invalid_request_error",
+						Code:           "no_image_text",
+						ConversationID: conversationID,
+						AccountEmail:   email,
+					}
+					return ImageResult{}, lease.AccountID, false, false, imageErr
 				}
 				if errors.Is(err, chatgpt.ErrImagePollTimeout) {
 					timeoutSource := "poll_budget"
@@ -711,14 +907,19 @@ func (s *AIService) generateImageWithSettings(ctx context.Context, request Image
 						timeoutSource = "request_deadline"
 					}
 					callLog.Add("轮询超时诊断摘要", map[string]any{
-						"position":          index,
-						"conversation_id":   conversationID,
-						"poll_count":        pollCount,
-						"message_count":     lastPollState.MessageCount,
-						"last_role":         lastPollState.LastRole,
-						"last_status":       lastPollState.LastStatus,
-						"has_image_pointer": lastPollState.HasImagePtr,
-						"timeout_source":    timeoutSource,
+						"position":              index,
+						"conversation_id":       conversationID,
+						"poll_count":            pollCount,
+						"message_count":         lastPollState.MessageCount,
+						"last_role":             lastPollState.LastRole,
+						"last_status":           lastPollState.LastStatus,
+						"last_tool_name":        lastPollState.LastToolName,
+						"last_recipient":        lastPollState.LastRecipient,
+						"tool_in_progress":      lastPollState.ToolInProgress,
+						"has_image_pointer":     lastPollState.HasImagePtr,
+						"early_stop_blocked_by": earlyStopBlockedBy,
+						"stable_polls":          stableTextPolls,
+						"timeout_source":        timeoutSource,
 					})
 				}
 			}
@@ -736,8 +937,8 @@ func (s *AIService) generateImageWithSettings(ctx context.Context, request Image
 				if err == nil {
 					callLog.Add("图片下载成功", map[string]any{"position": index, "bytes": len(data)})
 				}
-			} else if policyText.Len() > 0 && errors.Is(err, chatgpt.ErrImagePollTimeout) && ctx.Err() == nil {
-				// 仅在确认完整轮询超时且仍无图片时回退未知助手文案，避免覆盖网络/解析等真实轮询异常。
+			} else if !recoveredFromSSETimeout && policyText.Len() > 0 && errors.Is(err, chatgpt.ErrImagePollTimeout) && ctx.Err() == nil {
+				// 仅在确认完整轮询超时且仍无图片（且非 SSE 超时恢复路径）时回退未知助手文案，避免覆盖真实 504 超时。
 				imageErr := &ImageError{Err: errors.New(policyText.String()), Status: http.StatusBadGateway, Type: "server_error", Code: "upstream_error", ConversationID: conversationID, AccountEmail: email}
 				return ImageResult{}, lease.AccountID, false, false, imageErr
 			}
@@ -779,6 +980,12 @@ type pollAssistantStopError struct {
 
 func (e *pollAssistantStopError) Error() string { return e.text }
 
+type pollNoImageTextError struct {
+	text string
+}
+
+func (e *pollNoImageTextError) Error() string { return e.text }
+
 func applyAssistantNoImageDecision(text string, decision AssistantTextDecision, conversationID string, email string, outcome *repository.ImageOutcome) (bool, bool, *ImageError) {
 	switch decision.Kind {
 	case AssistantTextContentPolicy:
@@ -805,9 +1012,12 @@ func applyAssistantNoImageDecision(text string, decision AssistantTextDecision, 
 }
 
 func imageBatchTimeout(settings config.GenerationSettings) time.Duration {
+	if settings.Image.BatchTimeoutSeconds > 0 {
+		return min(time.Duration(settings.Image.BatchTimeoutSeconds)*time.Second, 10*time.Minute)
+	}
 	pollTimeout := time.Duration(settings.Image.PollTimeoutSeconds) * time.Second
 	if pollTimeout <= 0 {
-		pollTimeout = 300 * time.Second
+		pollTimeout = 230 * time.Second
 	}
 	initialWait := time.Duration(settings.Image.PollInitialWaitSeconds * float64(time.Second))
 	if initialWait < 0 {
@@ -817,7 +1027,18 @@ func imageBatchTimeout(settings config.GenerationSettings) time.Duration {
 	if pollTimeout <= 30*time.Second {
 		return max(single*2, 15*time.Second)
 	}
-	return min(single*2, 10*time.Minute)
+	return 285 * time.Second
+}
+
+func shouldCancelBatchOnError(err error) bool {
+	var ie *ImageError
+	if !errors.As(err, &ie) {
+		return false
+	}
+	if ie.Code == "content_policy_violation" {
+		return IsPromptLevelPolicyRefusal(ie.Error())
+	}
+	return ie.Code == "upstream_prepare_rejected" || ie.Code == "no_authorized_image_account"
 }
 
 func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *CallLog) ([]ImageResult, error) {
@@ -838,6 +1059,9 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	if settings.BaseURL != "" {
 		request.BaseURL = settings.BaseURL
 	}
+	if request.BatchID == "" && request.Count > 1 {
+		request.BatchID = NewID("imgb_")
+	}
 	request.Images = applyMasks(request.Images, request.Masks)
 	image := settings.Image
 	maxAccountAttempts := image.MaxAccountAttempts
@@ -845,17 +1069,35 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		maxAccountAttempts = 10
 	}
 	results := make([]ImageResult, request.Count)
+	succeeded := make([]bool, request.Count)
 	batchCtx, cancelBatch := context.WithTimeout(ctx, imageBatchTimeout(settings))
 	defer cancelBatch()
-	var firstErrMu sync.Mutex
+	var batchMu sync.Mutex
 	var firstErr error
-	failBatch := func(err error) {
-		firstErrMu.Lock()
+	succeededCount := 0
+	batchCanceled := false
+	recordSuccess := func(index int, result ImageResult) {
+		batchMu.Lock()
+		results[index] = result
+		if !succeeded[index] {
+			succeeded[index] = true
+			succeededCount++
+		}
+		batchMu.Unlock()
+	}
+	recordFailure := func(err error) {
+		batchMu.Lock()
 		if firstErr == nil {
 			firstErr = err
+		} else if errors.Is(firstErr, context.Canceled) && !errors.Is(err, context.Canceled) {
+			firstErr = err
 		}
-		firstErrMu.Unlock()
-		cancelBatch()
+		// 仅在 0 成功且命中提示词级必拒/公共参数拒绝时快速中止慢兄弟；已有成功图或随机出图拒图/超时绝不连坐作废。
+		if succeededCount == 0 && !batchCanceled && shouldCancelBatchOnError(err) {
+			batchCanceled = true
+			cancelBatch()
+		}
+		batchMu.Unlock()
 	}
 	var wait sync.WaitGroup
 	for index := range request.Count {
@@ -872,7 +1114,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 			for {
 				result, accountID, accountSwitched, retryable, err := s.generateImageWithSettings(batchCtx, request, callLog, index, excludedIDs, settings)
 				if err == nil {
-					results[index] = result
+					recordSuccess(index, result)
 					return
 				}
 				if accountID > 0 && !excludedSet[accountID] {
@@ -887,14 +1129,14 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 					if ie != nil && ie.Code == "insufficient_quota" && ie.RetryAfter == 0 && lastRetryAfter > 0 {
 						ie.RetryAfter = lastRetryAfter
 					}
-					failBatch(err)
+					recordFailure(err)
 					return
 				}
 				// 建会话前确认失效且已原子清理的死号走独立快速剔除预算，不消耗正常限流换号配额。
 				if accountSwitched && ie != nil && ie.ConversationID == "" && ie.invalidEliminated {
 					preConvInvalidSkips++
 					if preConvInvalidSkips > maxPreConvInvalidSkips {
-						failBatch(err)
+						recordFailure(err)
 						return
 					}
 					callLog.Add("账号令牌失效切换其他账号重试", map[string]any{"position": index, "switch": preConvInvalidSkips, "max_attempts": maxPreConvInvalidSkips, "error": err.Error()})
@@ -902,7 +1144,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 				}
 				if ie != nil && ie.ConversationID != "" && ie.Status != http.StatusTooManyRequests {
 					if postConvRedraws >= maxPostConvRedraws {
-						failBatch(err)
+						recordFailure(err)
 						return
 					}
 					postConvRedraws++
@@ -910,7 +1152,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 				if accountSwitched {
 					limitedAttempts++
 					if limitedAttempts >= maxAccountAttempts {
-						failBatch(err)
+						recordFailure(err)
 						return
 					}
 					switchMsg := "账号限流切换其他账号重试"
@@ -921,7 +1163,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 					continue
 				}
 				if transientAttempts >= image.AccountRetries {
-					failBatch(err)
+					recordFailure(err)
 					return
 				}
 				transientAttempts++
@@ -930,25 +1172,70 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		}(index)
 	}
 	wait.Wait()
-	if firstErr != nil {
-		detail := map[string]any{"error": firstErr.Error()}
+	completed := make([]ImageResult, 0, len(results))
+	urls := make([]string, 0, len(results))
+	for i, result := range results {
+		if succeeded[i] {
+			completed = append(completed, result)
+			urls = append(urls, result.URL)
+		}
+	}
+	if len(completed) == 0 {
+		errToReturn := firstErr
+		if errToReturn == nil {
+			errToReturn = newImageError(errors.New("image generation returned no results"))
+		}
+		detail := map[string]any{"error": errToReturn.Error()}
 		var imageErr *ImageError
-		if errors.As(firstErr, &imageErr) {
+		if errors.As(errToReturn, &imageErr) {
 			detail["account_email"], detail["conversation_id"] = imageErr.AccountEmail, imageErr.ConversationID
 		}
 		callLog.Save("调用失败", "failed", detail)
-		return nil, firstErr
+		return nil, errToReturn
 	}
-	urls := make([]string, 0, len(results))
-	for _, result := range results {
-		urls = append(urls, result.URL)
+	summaryStage := "调用完成"
+	saveDetail := map[string]any{"urls": urls, "requested_count": request.Count, "returned_count": len(completed)}
+	if len(completed) < request.Count {
+		summaryStage = "调用部分完成"
+		if firstErr != nil {
+			saveDetail["partial_error"] = firstErr.Error()
+		}
 	}
-	callLog.Save("调用完成", "success", map[string]any{"urls": urls})
-	return results, nil
+	callLog.Save(summaryStage, "success", saveDetail)
+	return completed, nil
 }
 
 func (s *AIService) IsImageModel(model string) bool {
 	return model == s.config.GenerationSnapshot().ImageModelName
+}
+
+func isTimeoutLikeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "context deadline exceeded") || strings.Contains(lower, "client.timeout")
+}
+
+func newTimeoutAwareImageError(err error, ctx context.Context) *ImageError {
+	var imageErr *ImageError
+	if errors.As(err, &imageErr) {
+		return imageErr
+	}
+	if errors.Is(err, chatgpt.ErrImagePollTimeout) {
+		return &ImageError{Err: err, Status: http.StatusGatewayTimeout, Type: "server_error", Code: "image_poll_timeout"}
+	}
+	if isTimeoutLikeError(err) {
+		code := "conversation_timeout"
+		if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			code = "batch_timeout"
+		}
+		return &ImageError{Err: err, Status: http.StatusGatewayTimeout, Type: "server_error", Code: code}
+	}
+	return newImageError(err)
 }
 
 func newImageError(err error) *ImageError {
@@ -960,6 +1247,12 @@ func newImageError(err error) *ImageError {
 	var upstreamErr *chatgpt.UpstreamHTTPError
 	if errors.As(err, &upstreamErr) && upstreamErr.Context == "/backend-api/f/conversation/prepare" && (upstreamErr.StatusCode == http.StatusBadRequest || upstreamErr.StatusCode == http.StatusUnprocessableEntity) {
 		return &ImageError{Err: err, Status: http.StatusUnprocessableEntity, Type: "invalid_request_error", Code: "upstream_prepare_rejected"}
+	}
+	if errors.Is(err, chatgpt.ErrImagePollTimeout) {
+		return &ImageError{Err: err, Status: http.StatusGatewayTimeout, Type: "server_error", Code: "image_poll_timeout"}
+	}
+	if isTimeoutLikeError(err) {
+		return &ImageError{Err: err, Status: http.StatusGatewayTimeout, Type: "server_error", Code: "conversation_timeout"}
 	}
 	message := strings.ToLower(err.Error())
 	if strings.Contains(message, "图片额度") || strings.Contains(message, "no available") && strings.Contains(message, "image quota") {
@@ -973,7 +1266,7 @@ func newImageError(err error) *ImageError {
 
 // imageRetryable 判断换账号重试是否有意义：内容违规和上游准备参数被拒绝都与账号无关。
 func imageRetryable(err *ImageError) bool {
-	return err.Code != "content_policy_violation" && err.Code != "upstream_prepare_rejected"
+	return err.Code != "content_policy_violation" && err.Code != "upstream_prepare_rejected" && err.Code != "no_image_text"
 }
 
 func imageValue(values []string, index int, fallback string) string {

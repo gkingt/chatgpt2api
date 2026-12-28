@@ -526,6 +526,8 @@ type PollConversationState struct {
 	ToolInProgress bool
 	LastRole       string
 	LastStatus     string
+	LastToolName   string
+	LastRecipient  string
 	MessageCount   int
 	HasImagePtr    bool
 }
@@ -1146,8 +1148,16 @@ func inspectConversationDetail(detail map[string]any) PollConversationState {
 			continue
 		}
 		recipient, _ := message["recipient"].(string)
+		if recipient != "" {
+			state.LastRecipient = recipient
+		}
 		if role == "tool" || (role == "assistant" && recipient != "" && recipient != "all") {
 			lastToolIdx = i
+			if name, _ := author["name"].(string); name != "" {
+				state.LastToolName = name
+			} else if recipient != "" && recipient != "all" {
+				state.LastToolName = recipient
+			}
 			if status == "in_progress" {
 				state.ToolInProgress = true
 			}

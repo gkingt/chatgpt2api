@@ -578,7 +578,11 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 }
 
 func parseImageRequestWithResolver(c *gin.Context, resolver *localImageResolver) (service.ImageRequest, error) {
-	result := service.ImageRequest{Count: 1, Quality: "auto", ResponseFormat: "b64_json", BaseURL: requestBaseURL(c)}
+	batchID := strings.TrimSpace(c.GetHeader("X-Image-Batch-ID"))
+	if len(batchID) > 64 {
+		batchID = batchID[:64]
+	}
+	result := service.ImageRequest{Count: 1, Quality: "auto", ResponseFormat: "b64_json", BaseURL: requestBaseURL(c), BatchID: batchID}
 	if strings.HasPrefix(c.GetHeader("Content-Type"), "multipart/form-data") {
 		if err := c.Request.ParseMultipartForm(0); err != nil {
 			return result, err

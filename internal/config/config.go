@@ -53,6 +53,8 @@ type ImageSettings struct {
 	PollTimeoutSeconds     int          `yaml:"poll_timeout_secs" json:"poll_timeout_secs"`
 	PollIntervalSeconds    float64      `yaml:"poll_interval_secs" json:"poll_interval_secs"`
 	PollInitialWaitSeconds float64      `yaml:"poll_initial_wait_secs" json:"poll_initial_wait_secs"`
+	BatchTimeoutSeconds    int          `yaml:"batch_timeout_secs" json:"batch_timeout_secs"`
+	EarlyStopNoImageText   *bool        `yaml:"early_stop_no_image_text" json:"early_stop_no_image_text"`
 	AccountConcurrency     int          `yaml:"account_concurrency" json:"account_concurrency"`
 	AccountRetries         int          `yaml:"account_retries" json:"account_retries"`
 	DownloadRetries        int          `yaml:"download_retries" json:"download_retries"`
@@ -128,8 +130,9 @@ func decodeConfig(path string, data []byte) (*Config, error) {
 		path: path, raw: map[string]any{},
 		Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true},
 		Image: ImageSettings{
-			RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10,
-			AccountConcurrency: 3, AccountRetries: 2,
+			RetentionDays: 30, PollTimeoutSeconds: 230, PollIntervalSeconds: 5, PollInitialWaitSeconds: 5,
+			BatchTimeoutSeconds: 285,
+			AccountConcurrency:  3, AccountRetries: 2,
 			DownloadRetries:      3,
 			UploadRetries:        3,
 			DownloadURLRetries:   3,
@@ -306,7 +309,7 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	if account == nil {
 		account = map[string]any{}
 	}
-	imageFields := map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_account_concurrency": "account_concurrency", "image_account_retries": "account_retries", "image_account_daily_limit": "account_daily_limit", "image_codex_model": "codex_model", "image_codex_image_model": "codex_image_model", "image_min_free_mb": "min_free_mb"}
+	imageFields := map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_batch_timeout_secs": "batch_timeout_secs", "image_early_stop_no_image_text": "early_stop_no_image_text", "image_account_concurrency": "account_concurrency", "image_account_retries": "account_retries", "image_account_daily_limit": "account_daily_limit", "image_codex_model": "codex_model", "image_codex_image_model": "codex_image_model", "image_min_free_mb": "min_free_mb"}
 	accountFields := map[string]string{"refresh_account_interval_minute": "refresh_interval_minute", "auto_remove_invalid_accounts": "auto_remove_invalid", "remove_conversation_after_result": "remove_conversation_after_result"}
 	for key := range imageRetryLimits {
 		imageFields["image_"+key] = key
@@ -377,6 +380,8 @@ func (c *Config) publicLocked() map[string]any {
 	result["image_poll_timeout_secs"] = c.Image.PollTimeoutSeconds
 	result["image_poll_interval_secs"] = c.Image.PollIntervalSeconds
 	result["image_poll_initial_wait_secs"] = c.Image.PollInitialWaitSeconds
+	result["image_batch_timeout_secs"] = c.Image.BatchTimeoutSeconds
+	result["image_early_stop_no_image_text"] = c.Image.EarlyStopNoImageText == nil || *c.Image.EarlyStopNoImageText
 	result["image_account_concurrency"] = c.Image.AccountConcurrency
 	result["image_account_retries"] = c.Image.AccountRetries
 	result["image_download_retries"] = c.Image.DownloadRetries

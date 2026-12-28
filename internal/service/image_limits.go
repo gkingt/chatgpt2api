@@ -48,6 +48,17 @@ type UpstreamLimitDecision struct {
 var (
 	rePolicyRefusal = regexp.MustCompile(`(?i)(内容政策|安全政策|使用政策|安全规范|安全規範|内容规范|內容規範|内容安全|內容安全|违反.*政策|違反.*政策|不符合.*政策|不当内容|不當內容|版权|版權|未成年|content\s+policy|usage\s+polic|safety\s+(?:polic|guideline)|violat(?:es?|ing)\s+(?:our\s+)?(?:content|usage|safety)?\s*polic|copyright)`)
 
+	// 泛化拒图句式（优先级严格低于额度、限流、技术故障，避免误伤“暂时无法生成，请稍后重试/额度不足”）。
+	reGenericPolicyRefusal = regexp.MustCompile(`(?i)((?:抱歉|很抱歉|非常抱歉)[，, ]*(?:我)?(?:不能|无法|無法)(?:直接)?(?:去除|消除|修改水印|生成(?:这类|此類|该类|該類|上述|这幅|這幅|这种|這種)?(?:图片|圖片|图像|圖像)|创建(?:这类|此類|该类|該類)?(?:图片|圖片|图像|圖像))|我无法协助(?:生成|创建|处理)|我無法協助(?:生成|創建|處理)|无法为你生成(?:这类|此類|该类|該類)?(?:图片|圖片|图像|圖像)|無法為你生成(?:这类|此類|该类|該類)?(?:图片|圖片|图像|圖像)|i['’]?m\s+sorry,?\s+(?:but\s+)?i\s+can(?:'t|not)\s+(?:generate|create|assist\s+with|help\s+with)\s+(?:that|this)(?:\s+(?:image|request))?|i['’]?m\s+unable\s+to\s+(?:generate|create)\s+(?:that|this)\s+image)`)
+
+	// 显式提示词级/固定禁止操作拒绝（只有明确针对提示词/请求本身的拒绝才允许在 0 成功时中止慢兄弟）。
+	rePromptLevelPolicyRefusal = regexp.MustCompile(`(?i)(该提示|該提示|该请求|該請求|此请求|此請求|你的请求|你的請求|提示词|提示詞|不能直接去除|水印|版权|版權|this\s+prompt|your\s+prompt|this\s+request|your\s+request|copyright|watermark)`)
+
+	reOutputImagePolicyRefusal = regexp.MustCompile(`(?i)(生成的图片|生成的圖片|生成的图像|生成的圖像|生成结果|生成結果|generated\s+image|resulting\s+image)`)
+
+	// 模型正在生成/排队中的过渡提示文案（绝不可触发纯文本无图早停）。
+	reGeneratingProgressText = regexp.MustCompile(`(?i)(正在为您|正在為您|正在生成|正在绘制|正在繪製|正在创建|正在創建|正在制作|正在製作|正在画|正在畫|请稍候|請稍候|请稍等|請稍等|稍候|稍等|马上就好|馬上就好|开始生成|開始生成|generating\s+(?:your\s+|the\s+)?image|creating\s+(?:your\s+|the\s+)?image|working\s+on\s+(?:your\s+|the\s+)?image|please\s+wait|hold\s+on|one\s+moment)`)
+
 	rePlanQuotaRefusal = regexp.MustCompile(`(?i)(套餐.*?(?:额度|額度|配额|配額)不足|(?:额度|額度|配额|配額)不足.*?(?:图像|圖像|图片|圖片)|(?:会有|會有)更多(?:额度|額度|配额|配額)可用|(?:已)?(?:达到|達到).*?(?:图像|圖像|图片|圖片).*?(?:上限|限额|限額)|(?:图像|圖像|图片|圖片|生图|生圖)(?:生成)?(?:额度|額度|配额|配額)(?:已)?(?:用完|耗尽|耗盡|不足)|plan\s+limit.*image|limit\s+for\s+(?:creating|generating)\s+images|image\s+generation\s+limit|more\s+(?:images?\s+)?will\s+be\s+available\s+after|reached.*image.*(?:limit|cap)|out\s+of\s+image\s+(?:generation\s+)?(?:credits|quota))`)
 
 	reRateLimitRefusal = regexp.MustCompile(`(?i)((?:频率|頻率)限制|(?:请求|請求)(?:过于|過於)(?:频繁|頻繁)|生成.*?(?:过于|過於)(?:频繁|頻繁)|(?:触发|觸發)了.*?(?:系统|系統)?(?:频率|頻率)?(?:限制|限流)|rate\s*limit|too\s+many\s+requests|generating\s+images\s+too\s+quickly|slow\s+down)`)
@@ -129,7 +140,31 @@ func ClassifyAssistantNoImageText(text string, now time.Time) AssistantTextDecis
 		return AssistantTextDecision{Kind: AssistantTextTechnicalError, Reason: "上游生图技术故障"}
 	}
 
+	// 5. 泛化拒图句式（已排除额度/限流/技术故障后兜底，不误伤限流或文件读取报错）
+	if reGenericPolicyRefusal.MatchString(trimmed) {
+		return AssistantTextDecision{Kind: AssistantTextContentPolicy, Reason: "内容政策拒绝"}
+	}
+
 	return AssistantTextDecision{Kind: AssistantTextUnknown}
+}
+
+// IsPromptLevelPolicyRefusal 仅对明确指向提示词/请求本身或固定禁止操作的拒绝返回 true。
+// 出图级随机拒图或未知变体默认返回 false，仅结束当前位置，不连坐取消同批兄弟。
+func IsPromptLevelPolicyRefusal(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || reOutputImagePolicyRefusal.MatchString(trimmed) {
+		return false
+	}
+	return rePromptLevelPolicyRefusal.MatchString(trimmed)
+}
+
+// IsGeneratingProgressText 判断助手文案是否为“正在绘制/请稍候”类过渡提示，避免误触发纯文本早停。
+func IsGeneratingProgressText(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	return reGeneratingProgressText.MatchString(trimmed)
 }
 
 // ClassifyUpstreamLimitError 识别上传 429、会话/准备 429、Codex SSE 限流及 Web SSE 限流错误。
