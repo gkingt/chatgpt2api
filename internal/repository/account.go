@@ -9,9 +9,10 @@ import (
 )
 
 const (
-	AccountHealthPending  = "pending"
-	AccountHealthVerified = "verified"
-	AccountHealthSuspect  = "suspect"
+	AccountHealthPending           = "pending"
+	AccountHealthVerified          = "verified"
+	AccountHealthSuspect           = "suspect"
+	AccountHealthObserveWindowSecs = 45
 )
 
 type Account struct {
@@ -256,7 +257,7 @@ func (r *Repository) SaveAccounts(ctx context.Context, items []Account) (int, in
 					item.HealthState = AccountHealthPending
 					item.LastVerifiedAt = 0
 					if item.NextCheckAt <= 0 {
-						item.NextCheckAt = nowUnix + 180
+						item.NextCheckAt = nowUnix + AccountHealthObserveWindowSecs
 					}
 					item.HealthFailures = 0
 					fields = append(fields, "health_state", "last_verified_at", "next_check_at", "health_failures")
@@ -276,11 +277,11 @@ func (r *Repository) SaveAccounts(ctx context.Context, items []Account) (int, in
 					} else {
 						item.HealthState = AccountHealthPending
 						if item.NextCheckAt == 0 {
-							nextAt := nowUnix + 180
+							nextAt := nowUnix + AccountHealthObserveWindowSecs
 							if item.CreatedAt != "" {
-								if created, parseErr := time.Parse(time.RFC3339, item.CreatedAt); parseErr == nil && nowUnix-created.Unix() >= 180 {
+								if created, parseErr := time.Parse(time.RFC3339, item.CreatedAt); parseErr == nil && nowUnix-created.Unix() >= AccountHealthObserveWindowSecs {
 									nextAt = nowUnix
-								} else if created, parseErr := time.Parse("2006-01-02 15:04:05", item.CreatedAt); parseErr == nil && nowUnix-created.Unix() >= 180 {
+								} else if created, parseErr := time.Parse("2006-01-02 15:04:05", item.CreatedAt); parseErr == nil && nowUnix-created.Unix() >= AccountHealthObserveWindowSecs {
 									nextAt = nowUnix
 								}
 							}

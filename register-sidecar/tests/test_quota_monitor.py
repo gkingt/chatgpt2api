@@ -1,6 +1,7 @@
 import json
 import sys
 import threading
+import time
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -138,27 +139,55 @@ def test_stale_summary_and_cooldown(service):
 
 
 def test_verified_quota_and_pending_backpressure(service):
-    service.update(AUTO)
+    service.update(AUTO)  # target_quota=200, min_quota=100
     summary = account_service.get_account_summary
     with patch.object(service, "_start_locked") as start:
-        # 1. pending 积压达到上限（25）时暂停自动启动，防止死号永动机空转
+        # 1. pending + suspect 合计达到上限（15）时暂缓启动
         summary.return_value = {
-            "quota": 500,
-            "active": 30,
+            "quota": 180,
+            "active": 16,
             "verified_quota": 20,
-            "verified_active": 2,
-            "pending_count": 25,
+            "verified_active": 1,
+            "pending_count": 10,
+            "suspect_count": 5,
         }
         service.auto_start_if_quota_low(service._generation)
         start.assert_not_called()
 
-        # 2. pending 消化后，虽然总 quota=300 >= 100，但真实可信 verified_quota=40 < 100，应及时触发补号
+        # 2. 虽然 verified_quota=40 < 100，但含待验证总剩余额度 quota=220 >= target_quota(200)，应暂缓等待网关验证，绝不超注
         summary.return_value = {
-            "quota": 300,
-            "active": 12,
+            "quota": 220,
+            "active": 10,
             "verified_quota": 40,
             "verified_active": 2,
-            "pending_count": 10,
+            "pending_count": 8,
+            "suspect_count": 0,
+        }
+        service.auto_start_if_quota_low(service._generation)
+        start.assert_not_called()
+
+        # 2.5 已验证额度本就满足阈值时应静默返回，不刷暂缓日志
+        logs_before = len(service.get()["logs"])
+        summary.return_value = {
+            "quota": 260,
+            "active": 11,
+            "verified_quota": 150,
+            "verified_active": 6,
+            "pending_count": 5,
+            "suspect_count": 0,
+        }
+        service.auto_start_if_quota_low(service._generation)
+        start.assert_not_called()
+        assert len(service.get()["logs"]) == logs_before
+
+        # 3. 含待验证总额度仍低于目标（150 < 200）且 verified_quota(40) < min_quota(100) 且积压 < 15，应及时触发补号
+        summary.return_value = {
+            "quota": 150,
+            "active": 6,
+            "verified_quota": 40,
+            "verified_active": 2,
+            "pending_count": 4,
+            "suspect_count": 0,
         }
         service.auto_start_if_quota_low(service._generation)
         start.assert_called_once()
@@ -205,12 +234,13 @@ def test_gateway_summary_preserves_health_fields_end_to_end(service):
 def test_backpressure_pauses_without_stopping_and_resumes_when_drained(service):
     service.update({"mode": "available", "target_available": 10, "check_interval": 1, "threads": 1})
     summary = account_service.get_account_summary
-    # start() 读取第 1 次，循环内第 2 次背压暂缓提交（任务不退出），第 3 次积压消化恢复提交，第 4 次达标结束
+    # start() 读取第 1 次，循环内第 2 次 total_available=12 >= 10 暂缓提交等待验证，
+    # 第 3 次部分待验证号失效跌回 total_available=6 < 10 自动恢复补号，第 4 次 verified_active=10 精准停止
     summary.side_effect = [
-        {"quota": 500, "active": 30, "verified_quota": 20, "verified_active": 2, "pending_count": 25},
-        {"quota": 500, "active": 30, "verified_quota": 20, "verified_active": 2, "pending_count": 25},
-        {"quota": 200, "active": 10, "verified_quota": 40, "verified_active": 4, "pending_count": 5},
-        {"quota": 300, "active": 12, "verified_quota": 250, "verified_active": 10, "pending_count": 2},
+        {"quota": 300, "active": 12, "verified_quota": 50, "verified_active": 2, "pending_count": 10, "suspect_count": 0},
+        {"quota": 300, "active": 12, "verified_quota": 50, "verified_active": 2, "pending_count": 10, "suspect_count": 0},
+        {"quota": 150, "active": 6, "verified_quota": 100, "verified_active": 4, "pending_count": 2, "suspect_count": 0},
+        {"quota": 260, "active": 10, "verified_quota": 260, "verified_active": 10, "pending_count": 0, "suspect_count": 0},
     ]
     submitted_calls = []
 
@@ -224,5 +254,94 @@ def test_backpressure_pauses_without_stopping_and_resumes_when_drained(service):
         assert not service._runner.is_alive()
     assert len(submitted_calls) >= 1
     assert summary.call_count >= 4
+
+
+def test_successful_registration_immediately_refreshes_metrics_before_next_submit(service):
+    service.update({"mode": "quota", "target_quota": 200, "check_interval": 60, "threads": 1})
+    summary = account_service.get_account_summary
+    # 即使 check_interval=60s，第 1 个号注册成功后也应立即重查号池并触发在途额度刹车，不再盲目提交第 2 个号
+    summary.side_effect = [
+        {"quota": 175, "active": 7, "verified_quota": 175, "verified_active": 7, "pending_count": 0, "suspect_count": 0},
+        {"quota": 175, "active": 7, "verified_quota": 175, "verified_active": 7, "pending_count": 0, "suspect_count": 0},
+        {"quota": 200, "active": 8, "verified_quota": 175, "verified_active": 7, "pending_count": 1, "suspect_count": 0},
+    ]
+    submitted_calls = []
+
+    def fake_worker(idx):
+        submitted_calls.append(idx)
+        return {"ok": True, "index": idx}
+
+    with patch("services.register_service.openai_register.worker", side_effect=fake_worker):
+        service.start()
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and summary.call_count < 3:
+                time.sleep(0.05)
+            assert summary.call_count == 3
+            assert submitted_calls == [1]
+        finally:
+            service.stop()
+            if service._runner:
+                service._runner.join(timeout=5)
+        assert not service._runner.is_alive()
+    assert submitted_calls == [1]
+
+
+def test_multithread_submit_respects_inflight_backlog_and_available_deficit(service):
+    # 1. available 模式：target=10, total_available=9（缺口 1），即使 threads=3 也只允许提交 1 个
+    service.update({"mode": "available", "target_available": 10, "check_interval": 60, "threads": 3})
+    summary = account_service.get_account_summary
+    summary.side_effect = [
+        {"quota": 225, "active": 9, "verified_quota": 200, "verified_active": 8, "pending_count": 1, "suspect_count": 0},
+        {"quota": 225, "active": 9, "verified_quota": 200, "verified_active": 8, "pending_count": 1, "suspect_count": 0},
+        {"quota": 250, "active": 10, "verified_quota": 250, "verified_active": 10, "pending_count": 0, "suspect_count": 0},
+    ]
+    submitted_available = []
+    release_worker = threading.Event()
+
+    def worker_available(idx):
+        submitted_available.append(idx)
+        release_worker.wait(timeout=2.0)
+        return {"ok": True, "index": idx}
+
+    with patch("services.register_service.openai_register.worker", side_effect=worker_available):
+        service.start()
+        try:
+            time.sleep(0.15)
+            assert submitted_available == [1]
+        finally:
+            release_worker.set()
+            service._runner.join(timeout=5)
+        assert not service._runner.is_alive()
+    assert submitted_available == [1]
+
+    # 2. quota 模式：待验证 14 个（上限 15），即使 threads=3 也只允许提交 1 个，避免把积压打到 17
+    service.update({"mode": "quota", "target_quota": 600, "check_interval": 60, "threads": 3})
+    summary.side_effect = [
+        {"quota": 400, "active": 16, "verified_quota": 50, "verified_active": 2, "pending_count": 13, "suspect_count": 1},
+        {"quota": 400, "active": 16, "verified_quota": 50, "verified_active": 2, "pending_count": 13, "suspect_count": 1},
+        {"quota": 425, "active": 17, "verified_quota": 50, "verified_active": 2, "pending_count": 14, "suspect_count": 1},
+    ]
+    submitted_quota = []
+    release_quota = threading.Event()
+
+    def worker_quota(idx):
+        submitted_quota.append(idx)
+        release_quota.wait(timeout=2.0)
+        return {"ok": True, "index": idx}
+
+    with patch("services.register_service.openai_register.worker", side_effect=worker_quota):
+        service.start()
+        try:
+            time.sleep(0.15)
+            assert submitted_quota == [1]
+        finally:
+            release_quota.set()
+            service.stop()
+            if service._runner:
+                service._runner.join(timeout=5)
+        assert not service._runner.is_alive()
+    assert submitted_quota == [1]
+
 
 

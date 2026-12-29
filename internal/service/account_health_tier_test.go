@@ -413,5 +413,56 @@ func TestMarkAccountProbeVerifiedPreservesFutureLongCooldownCheck(t *testing.T) 
 	}
 }
 
+func TestProbeSuspectBackoffUsesCompletionTimeNotBatchStart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	repo, err := repository.Open("sqlite:///" + filepath.Join(t.TempDir(), "probe_slow_backoff.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+
+	now := time.Now().UTC()
+	em := "slow-502@test"
+	tok := makeJWT(em, "free", "client-web", now.Add(48*time.Hour))
+	if _, _, err := repo.SaveAccounts(ctx, []repository.Account{{
+		AccessToken: tok, RefreshToken: "rt-slow", Email: &em, Type: "free", Status: "正常",
+		CreatedAt: now.Add(-2 * time.Minute).Format(time.RFC3339),
+		HealthState: repository.AccountHealthPending, NextCheckAt: now.Unix() - 5,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟上游慢 502（耗时 2.2s），确保至少跨越 2 个 Unix 秒，验证 suspect 退避基于实际失败完成时间而非批次开始时间。
+	backendSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		time.Sleep(2200 * time.Millisecond)
+		w.WriteHeader(stdhttp.StatusBadGateway)
+		_, _ = w.Write([]byte("slow proxy 502"))
+	}))
+	defer backendSrv.Close()
+
+	accounts := NewAccountService(repo, NewProxyService(&config.Config{})).WithUpstreamBaseURLs(backendSrv.URL, backendSrv.URL)
+	beforeUnix := time.Now().UTC().Unix()
+	if probed := accounts.RunHealthProbeBatch(ctx); probed != 1 {
+		t.Fatalf("probed = %d, want 1", probed)
+	}
+	afterUnix := time.Now().UTC().Unix()
+	acct, err := repo.AccountByEmail(ctx, em)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acct.HealthState != repository.AccountHealthSuspect {
+		t.Fatalf("health_state = %q, want suspect", acct.HealthState)
+	}
+	if afterUnix < beforeUnix+2 {
+		t.Fatalf("test clock did not advance >=2s across 2.2s sleep: before=%d after=%d", beforeUnix, afterUnix)
+	}
+	// 首次 suspect 退避 30s，若用 batch start 时间则 next_check_at == beforeUnix+30，严格小于 afterUnix+29 (>= beforeUnix+31)。
+	if acct.NextCheckAt < afterUnix+29 {
+		t.Fatalf("suspect next_check_at = %d, want >= %d (before=%d after=%d)", acct.NextCheckAt, afterUnix+29, beforeUnix, afterUnix)
+	}
+}
+
 var _ = (*sync.Mutex)(nil)
 var _ = (*http.Request)(nil)

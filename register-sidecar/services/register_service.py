@@ -20,7 +20,7 @@ REGISTER_FILE = DATA_DIR / "register.json"
 RUNNING_SAVE_INTERVAL_SECS = 2.0
 MAX_CONSECUTIVE_FAILURES = 10
 AUTO_RESTART_COOLDOWN_SECS = 60.0
-AUTO_REGISTER_MAX_PENDING_ACCOUNTS = 25
+AUTO_REGISTER_MAX_PENDING_ACCOUNTS = 15
 SECRET_MASK = "[REDACTED]"
 _SECRET_KEY_NAMES = {
     "access_token",
@@ -549,14 +549,11 @@ class RegisterService:
                 return
             threshold = self._config["auto_start_register_min_quota"]
             self._config["stats"].update(metrics)
-            pending_count = int(metrics.get("pending_count") or 0)
-            if pending_count >= AUTO_REGISTER_MAX_PENDING_ACCOUNTS:
-                self._append_log(
-                    f"观察区待验证账号已积压 {pending_count} 个（上限 {AUTO_REGISTER_MAX_PENDING_ACCOUNTS}），暂缓自动启动等待网关复检消化",
-                    "yellow",
-                )
-                return
             if metrics["current_quota"] >= threshold:
+                return
+            pause_reason = self._backpressure_reason(self._config, metrics)
+            if pause_reason:
+                self._append_log(f"{pause_reason}，暂缓自动启动等待网关验证完成", "yellow")
                 return
             try:
                 self._start_locked(metrics)
@@ -634,6 +631,33 @@ class RegisterService:
             metrics["suspect_count"] = suspect_count
         return metrics
 
+    def _backpressure_reason(self, cfg: dict, metrics: dict) -> str:
+        mode = str(cfg.get("mode") or "total")
+        if mode not in {"quota", "available"}:
+            return ""
+        unverified_count = int(metrics.get("pending_count") or 0) + int(metrics.get("suspect_count") or 0)
+        if unverified_count <= 0:
+            return ""
+        if mode == "quota":
+            target_quota = int(cfg.get("target_quota") or 1)
+            raw_total_quota = metrics.get("total_quota")
+            if raw_total_quota is None:
+                raw_total_quota = metrics.get("current_quota", 0)
+            total_quota = int(raw_total_quota)
+            if total_quota >= target_quota:
+                return f"含待验证账号总剩余额度已达 {total_quota}（目标 {target_quota}，待验证 {unverified_count} 个）"
+        elif mode == "available":
+            target_available = int(cfg.get("target_available") or 1)
+            raw_total_available = metrics.get("total_available")
+            if raw_total_available is None:
+                raw_total_available = metrics.get("current_available", 0)
+            total_available = int(raw_total_available)
+            if total_available >= target_available:
+                return f"含待验证账号总可用数已达 {total_available}（目标 {target_available}，待验证 {unverified_count} 个）"
+        if unverified_count >= AUTO_REGISTER_MAX_PENDING_ACCOUNTS:
+            return f"待验证账号已积压 {unverified_count} 个（上限 {AUTO_REGISTER_MAX_PENDING_ACCOUNTS}）"
+        return ""
+
     def _target_reached(self, cfg: dict, success: int = 0, *, metrics: dict | None = None, log_result: bool = True) -> bool:
         mode = str(cfg.get("mode") or "total")
         metrics = metrics or self._pool_metrics()
@@ -650,11 +674,25 @@ class RegisterService:
             return reached
         return success >= int(cfg.get("total") or 1)
 
-    def _can_submit_more(self, cfg: dict, success: int, running: int) -> bool:
+    def _can_submit_more(self, cfg: dict, success: int, running: int, metrics: dict | None = None) -> bool:
         mode = str(cfg.get("mode") or "total")
-        if mode != "total":
+        if mode == "total":
+            return success + running < int(cfg.get("total") or 1)
+        if not metrics:
             return True
-        return success + running < int(cfg.get("total") or 1)
+        has_health_counts = "pending_count" in metrics or "suspect_count" in metrics
+        if has_health_counts:
+            unverified_count = int(metrics.get("pending_count") or 0) + int(metrics.get("suspect_count") or 0)
+            if unverified_count + running >= AUTO_REGISTER_MAX_PENDING_ACCOUNTS:
+                return False
+        if mode == "available":
+            target_available = int(cfg.get("target_available") or 1)
+            raw_total_available = metrics.get("total_available")
+            if raw_total_available is None:
+                raw_total_available = metrics.get("current_available", 0)
+            return int(raw_total_available) + running < target_available
+        # quota 模式下单号额度受网关配置动态决定，通过 total_quota 刹车 + 成功即刷指标 + 待验证积压上限将并发超额收口在 <= threads-1。
+        return True
 
     def _bump(self, *, save: bool = True, force_save: bool = False, **updates) -> None:
         with self._lock:
@@ -713,14 +751,11 @@ class RegisterService:
                     allow_submit = False
                 else:
                     target_reached = self._target_reached(cfg, success, metrics=metrics, log_result=refresh_metrics)
-                    pending_count = int(metrics.get("pending_count") or 0)
-                    if mode in {"quota", "available"} and not target_reached and pending_count >= AUTO_REGISTER_MAX_PENDING_ACCOUNTS:
+                    pause_reason = "" if target_reached else self._backpressure_reason(cfg, metrics)
+                    if pause_reason:
                         allow_submit = False
                         if refresh_metrics:
-                            self._append_log(
-                                f"观察区待验证账号已积压 {pending_count} 个（上限 {AUTO_REGISTER_MAX_PENDING_ACCOUNTS}），暂缓提交等待网关复检消化",
-                                "yellow",
-                            )
+                            self._append_log(f"{pause_reason}，暂缓提交等待网关验证完成", "yellow")
                     else:
                         allow_submit = True
                 while (
@@ -730,11 +765,11 @@ class RegisterService:
                     and now >= next_submit_at
                     and not target_reached
                     and len(futures) < threads
-                    and self._can_submit_more(cfg, success, len(futures))
+                    and self._can_submit_more(cfg, success, len(futures), metrics)
                 ):
                     submitted += 1
                     futures.add(executor.submit(openai_register.worker, submitted))
-                    if self._can_submit_more(cfg, success, len(futures)):
+                    if self._can_submit_more(cfg, success, len(futures), metrics):
                         continue
                     target_reached = self._target_reached(cfg, success, metrics=metrics, log_result=False)
                 self._bump(running=len(futures), done=done, success=success, fail=fail)
@@ -763,6 +798,8 @@ class RegisterService:
                     if result.get("ok"):
                         success += 1
                         consecutive_failures = 0
+                        if mode in {"quota", "available"}:
+                            next_metrics_at = 0.0
                     else:
                         fail += 1
                         consecutive_failures += 1

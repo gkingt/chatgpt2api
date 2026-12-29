@@ -21,10 +21,11 @@ import (
 
 const (
 	codexClientID            = "app_EMoamEEZ73f0CkXaXp7hrann"
-	healthProbeBatchSize     = 8
-	healthProbeConcurrency   = 4
-	healthProbeLeaseSecs     = 5 * 60
-	healthPendingObserveSecs = 3 * 60
+	healthProbeBatchSize     = 12
+	healthProbeConcurrency   = 6
+	healthProbeLeaseSecs     = 3 * 60
+	healthProbeSingleTimeout = 60 * time.Second
+	healthPendingObserveSecs = repository.AccountHealthObserveWindowSecs
 	healthRecheckWindowSecs  = 20 * 60
 	healthRecheckDelaySecs   = 15 * 60
 )
@@ -520,7 +521,7 @@ func (s *AccountService) RefreshScheduled(ctx context.Context) error {
 			_, _ = s.repo.RecordAccountHealthCheck(ctx, item.ID, plan, acctID, 0, "")
 		}
 	}
-	// 健康巡检由独立调度器统一控制并发上限（4 路），此处仅发合并唤醒信号。
+	// 健康巡检由独立调度器统一控制并发上限，此处仅发合并唤醒信号。
 	s.TriggerHealthProbe()
 	return nil
 }
@@ -565,7 +566,7 @@ func (s *AccountService) RunHealthProbeBatch(ctx context.Context) int {
 		go func(acct repository.Account) {
 			defer wg.Done()
 			defer func() { <-slots }()
-			s.probeSingleAccount(ctx, acct, now)
+			s.probeSingleAccount(ctx, acct)
 		}(item)
 	}
 	wg.Wait()
@@ -573,9 +574,15 @@ func (s *AccountService) RunHealthProbeBatch(ctx context.Context) int {
 }
 
 func suspectBackoffSecs(failures int) int64 {
-	// 3m -> 6m -> 9m -> 12m -> 15m 封顶
-	step := min(failures+1, 5)
-	return int64(step * 3 * 60)
+	// 30s -> 60s -> 120s -> 240s -> 300s 封顶，避免偶发代理 502 长时间滞留待复检。
+	backoffs := [...]int64{30, 60, 120, 240, 300}
+	if failures < 0 {
+		failures = 0
+	}
+	if failures >= len(backoffs) {
+		return backoffs[len(backoffs)-1]
+	}
+	return backoffs[failures]
 }
 
 func cooldownPreExpiryCheckAt(acct repository.Account, nowUnix int64) int64 {
@@ -617,7 +624,7 @@ func (s *AccountService) markAccountProbeSuspect(ctx context.Context, acct repos
 	}
 }
 
-func (s *AccountService) probeSingleAccount(ctx context.Context, item repository.Account, now time.Time) {
+func (s *AccountService) probeSingleAccount(ctx context.Context, item repository.Account) {
 	current, err := s.repo.AccountByID(ctx, item.ID)
 	if err != nil || current.Status != "正常" || current.Email == nil || *current.Email == "" {
 		return
@@ -626,28 +633,30 @@ func (s *AccountService) probeSingleAccount(ctx context.Context, item repository
 	if item.AccessToken != "" && current.AccessToken != item.AccessToken {
 		return
 	}
+	probeCtx, cancelProbe := context.WithTimeout(ctx, healthProbeSingleTimeout)
+	defer cancelProbe()
 	email := *current.Email
 	active := current.AccessToken
 	check := func(acct repository.Account, token string) error {
 		client := s.newBackendAPI(acct, token)
 		defer client.Close()
-		_, err := client.Me(ctx)
+		_, err := client.Me(probeCtx)
 		return err
 	}
 	err = check(current, active)
 	if err == nil {
-		s.markAccountProbeVerified(ctx, current, active, now)
+		s.markAccountProbeVerified(ctx, current, active, time.Now().UTC())
 		return
 	}
 	if ctx.Err() != nil {
 		return
 	}
 	if !invalidTokenError(err) {
-		// 代理/网络/5xx 瞬时异常：转 suspect 并退避复检，绝不误删或标异常。
-		s.markAccountProbeSuspect(ctx, current, active, now, err.Error())
+		// 代理/网络/5xx 或单号巡检超时：转 suspect 并按实际完成时间计算退避，绝不误删或标异常。
+		s.markAccountProbeSuspect(ctx, current, active, time.Now().UTC(), err.Error())
 		return
 	}
-	refreshed, authFailed, refreshErr := s.refreshTokenForEmail(ctx, email, active, true, 0)
+	refreshed, authFailed, refreshErr := s.refreshTokenForEmail(probeCtx, email, active, true, 0)
 	if refreshErr == nil && refreshed != "" && refreshed != active {
 		updated, getErr := s.repo.AccountByID(ctx, current.ID)
 		if getErr != nil {
@@ -656,20 +665,24 @@ func (s *AccountService) probeSingleAccount(ctx context.Context, item repository
 		active = refreshed
 		err = check(updated, active)
 		if err == nil {
-			s.markAccountProbeVerified(ctx, updated, active, now)
+			s.markAccountProbeVerified(ctx, updated, active, time.Now().UTC())
 			return
 		}
 		if ctx.Err() != nil {
 			return
 		}
 		if !invalidTokenError(err) {
-			s.markAccountProbeSuspect(ctx, updated, active, now, err.Error())
+			s.markAccountProbeSuspect(ctx, updated, active, time.Now().UTC(), err.Error())
 			return
 		}
 	} else if !authFailed {
-		// 刷新遇瞬时网络/代理错误，转 suspect 退避，绝不误删或标异常。
+		// 刷新遇瞬时网络/代理错误或单号巡检超时，按实际完成时间转 suspect 退避，绝不误删或标异常。
 		if ctx.Err() == nil {
-			s.markAccountProbeSuspect(ctx, current, active, now, err.Error())
+			errMsg := err.Error()
+			if refreshErr != nil {
+				errMsg = refreshErr.Error()
+			}
+			s.markAccountProbeSuspect(ctx, current, active, time.Now().UTC(), errMsg)
 		}
 		return
 	}

@@ -28,8 +28,8 @@ func (s *Scheduler) Run(ctx context.Context) {
 
 func (s *Scheduler) probeAccountHealth(ctx context.Context) {
 	const (
-		probeInterval = 30 * time.Second
-		minWakeGap    = 5 * time.Second
+		probeInterval = 10 * time.Second
+		minWakeGap    = 3 * time.Second
 	)
 	ticker := time.NewTicker(probeInterval)
 	defer ticker.Stop()
